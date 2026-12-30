@@ -46,7 +46,7 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
         : base(
             StaticName,
             StaticIcon,
-            SubmenuNames.Distort,
+            submenuName: null,
             BitmapEffectOptions.Create() with
             {
                 IsConfigurable = true

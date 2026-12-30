@@ -37,7 +37,7 @@
      ```
 3. 重新啟動 **Paint.NET (需 v5.2 或以上版本)**。
 4. 開啟欲校正的掃描圖片，點選選單：
-   **`效果 (Effects)` → `扭曲 (Distort)` → `ScanTailor 自動糾偏與曲面展平 (Deskew & Dewarp)`**。
+   **`效果 (Effects)` → `ScanTailor 自動糾偏與曲面展平 (Deskew & Dewarp)`**（直接位於「效果」選單第一層）。
 
 ---
 
