@@ -94,8 +94,6 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
     // Stage 2B — Content Box controls
     private AppleSegmentedControl _contentModeSeg = null!;
     private Label _contentSizeLabel = null!;
-    private AppleButton _contentRedetectBtn = null!;
-    private AppleButton _contentClearOrCreateBtn = null!;
 
     // Stage 3 — Dewarping controls
     private AppleSegmentedControl _dewarpModeSeg = null!;
@@ -197,11 +195,14 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             _canvas.DpiY = (double)_dpiSpinBox.Value;
 
             double angle = token.DeskewAngleDeg;
-            if (!token.Initialized && token.DeskewMode == DeskewMode.Auto)
+            if (token.DeskewMode == DeskewMode.Auto)
             {
                 SkewResult res = GetOrComputeInitialAutoSkew();
                 _lastSkewConfidence = res.Confidence;
-                angle = res.IsConfident ? res.DeskewAngleDeg : 0.0;
+                if (!token.Initialized)
+                {
+                    angle = res.IsConfident ? res.DeskewAngleDeg : 0.0;
+                }
             }
 
             _canvas.ActiveTab = token.ActiveTab;
@@ -236,6 +237,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             _bgFillCombo.SelectedIndex = System.Math.Clamp((int)token.BackgroundFillMode, 0, 3);
             _clearOutsideSwitch.Checked = token.ClearOutsideDewarpBounds;
 
+            UpdateSkewConfidenceText();
             RebuildDeskewedImageIfNeeded();
             SyncSelectContentSpinBoxesFromCanvas();
             RefreshAllStageUiState();
@@ -600,7 +602,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
 
     private void RemoveManualContentBox()
     {
-        _canvas.ContentBoxMode = BoxDetectMode.Manual;
+        _canvas.ContentBoxMode = BoxDetectMode.Disabled;
         _canvas.ContentRect = new Rect2d(0, 0, 0, 0);
         SyncSelectContentSpinBoxesFromCanvas();
         RefreshAllStageUiState();
@@ -622,15 +624,10 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             _pageHeightMmSpin.Value = ClampDecimal(phMm, 10m, 2500m);
             _pageAutoSizeLabel.Text = $"偵測紙張尺寸：{pwMm:F1} × {phMm:F1} mm ({refPage.Width:F0} × {refPage.Height:F0} px)";
 
-            if (_canvas.ContentBoxMode == BoxDetectMode.Disabled)
+            if (_canvas.ContentBoxMode == BoxDetectMode.Disabled || _canvas.ContentRect.IsEmpty)
             {
                 _contentSizeLabel.Text = "狀態：未啟用（保留整頁原貌）";
                 _contentSizeLabel.ForeColor = AppleTheme.TextSecondary;
-            }
-            else if (_canvas.ContentRect.IsEmpty)
-            {
-                _contentSizeLabel.Text = "狀態：內容框已移除（右鍵或按下方按鈕建立）";
-                _contentSizeLabel.ForeColor = AppleTheme.AccentOrange;
             }
             else
             {
@@ -902,7 +899,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         };
         root.SuspendLayout();
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 344F));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 364F));
 
         TableLayoutPanel leftWorkspace = new()
         {
@@ -1183,8 +1180,9 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         _deskewModeSeg.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressUiEvents) return;
+            int selected = _deskewModeSeg.SelectedIndex;
             SwitchActiveTab(ActiveFilterTab.Deskew);
-            if (_deskewModeSeg.SelectedIndex == 0)
+            if (selected == 0)
             {
                 RunAutoDeskew(updateCanvasAndToken: true);
             }
@@ -1302,8 +1300,8 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         _pageModeSeg.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressUiEvents) return;
-            SwitchActiveTab(ActiveFilterTab.SelectContent);
             BoxDetectMode targetMode = (BoxDetectMode)System.Math.Clamp(_pageModeSeg.SelectedIndex, 0, 2);
+            SwitchActiveTab(ActiveFilterTab.SelectContent);
 
             if (targetMode == BoxDetectMode.Disabled)
             {
@@ -1542,15 +1540,16 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
 
     /// <summary>
     /// Replicates ScanTailor Advanced's Select Content -> Content Box panel (Disable / Auto / Manual).
+    /// Disable = remove/turn off content box; Auto = auto-detect text block; Manual = drag blue box handles.
     /// </summary>
     private AppleCardPanel BuildContentBoxCard()
     {
         AppleCardPanel card = new()
         {
             Title = "Content Box · 正文內容框",
-            BadgeText = "Disable",
+            BadgeText = "Off",
             BadgeColor = AppleTheme.AccentBlue,
-            Size = new Size(316, 168),
+            Size = new Size(316, 128),
             Margin = new Padding(0, 0, 0, 10)
         };
 
@@ -1565,12 +1564,13 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         _contentModeSeg.SelectedIndexChanged += (_, _) =>
         {
             if (_suppressUiEvents) return;
-            SwitchActiveTab(ActiveFilterTab.SelectContent);
             BoxDetectMode targetMode = (BoxDetectMode)System.Math.Clamp(_contentModeSeg.SelectedIndex, 0, 2);
+            SwitchActiveTab(ActiveFilterTab.SelectContent);
 
             if (targetMode == BoxDetectMode.Disabled)
             {
                 _canvas.ContentBoxMode = BoxDetectMode.Disabled;
+                _canvas.ContentRect = new Rect2d(0, 0, 0, 0);
                 SyncSelectContentSpinBoxesFromCanvas();
                 RefreshAllStageUiState();
                 ScheduleTokenSync();
@@ -1605,44 +1605,11 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             Font = new Font("Segoe UI", 8.25F)
         };
 
-        _contentRedetectBtn = new AppleButton
-        {
-            Text = "自動框選正文",
-            Location = new Point(12, 99),
-            Size = new Size(142, 28),
-            ButtonStyle = AppleButtonStyle.TintedBlue
-        };
-        _contentRedetectBtn.Click += (_, _) =>
-        {
-            SwitchActiveTab(ActiveFilterTab.SelectContent);
-            RunAutoContentBox(syncAfter: true);
-        };
-
-        _contentClearOrCreateBtn = new AppleButton
-        {
-            Text = "手動建立內容框",
-            Location = new Point(162, 99),
-            Size = new Size(142, 28),
-            ButtonStyle = AppleButtonStyle.Secondary
-        };
-        _contentClearOrCreateBtn.Click += (_, _) =>
-        {
-            SwitchActiveTab(ActiveFilterTab.SelectContent);
-            if (_canvas.ContentBoxMode != BoxDetectMode.Disabled && !_canvas.ContentRect.IsEmpty)
-            {
-                RemoveManualContentBox();
-            }
-            else
-            {
-                CreateManualContentBoxAt(null);
-            }
-        };
-
         Label tipLbl = new()
         {
-            Text = "雙擊靠近文字處可自動吸附邊緣 · Shift+拖曳整體平移",
-            Location = new Point(14, 134),
-            Size = new Size(288, 22),
+            Text = "拖曳藍框邊角微調 · Shift+拖曳平移 · 雙擊吸附文字邊緣",
+            Location = new Point(14, 97),
+            Size = new Size(288, 20),
             ForeColor = AppleTheme.TextMuted,
             BackColor = AppleTheme.CardBg,
             Font = new Font("Segoe UI", 7.85F)
@@ -1652,8 +1619,6 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         {
             _contentModeSeg,
             _contentSizeLabel,
-            _contentRedetectBtn,
-            _contentClearOrCreateBtn,
             tipLbl
         });
         return card;
@@ -1950,13 +1915,11 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
 
             // 2B. Content Box state & badge
             _contentModeSeg.SelectedIndex = (int)_canvas.ContentBoxMode;
-            bool hasContentBox = _canvas.ContentBoxMode != BoxDetectMode.Disabled && !_canvas.ContentRect.IsEmpty;
-            _contentClearOrCreateBtn.Text = hasContentBox ? "移除內容框 (Del)" : "建立內容框 (Ins)";
             _contentBoxCard.BadgeText = _canvas.ContentBoxMode switch
             {
                 BoxDetectMode.Disabled => "Off",
                 BoxDetectMode.Auto => "Auto",
-                _ => _canvas.ContentRect.IsEmpty ? "Empty" : "Manual"
+                _ => "Manual"
             };
 
             // 3. Dewarp state & badge

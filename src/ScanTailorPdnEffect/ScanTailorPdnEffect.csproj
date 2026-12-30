@@ -12,9 +12,9 @@
     <GenerateDependencyFile>false</GenerateDependencyFile>
     <AssemblyName>ScanTailorPdnEffect</AssemblyName>
     <RootNamespace>ScanTailorPdnEffect</RootNamespace>
-    <Version>1.1.1</Version>
-    <FileVersion>1.1.1.0</FileVersion>
-    <AssemblyVersion>1.1.1.0</AssemblyVersion>
+    <Version>1.1.2</Version>
+    <FileVersion>1.1.2.0</FileVersion>
+    <AssemblyVersion>1.1.2.0</AssemblyVersion>
     <Authors>chieh0958</Authors>
     <Description>ScanTailor Advanced Deskew, Select Content (A4 Page Box &amp; Content Box) &amp; Cylindrical Dewarping plugin for Paint.NET 5.2+</Description>
   </PropertyGroup>

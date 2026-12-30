@@ -53,10 +53,15 @@ public sealed class ScanTailorCanvasControl : Control
         Page = 2
     }
 
+    private const int BitmapPadPx = 24;
+
     private Bitmap? _sourceBitmap;
     private Bitmap? _deskewedBitmap;
     private Bitmap? _previewResultBitmap;
     private BgraImage? _deskewedBgraRef;
+    private bool _sourceHasAlpha;
+    private bool _deskewedHasAlpha;
+    private bool _previewHasAlpha;
 
     private int _imageWidth = 1;
     private int _imageHeight = 1;
@@ -355,7 +360,7 @@ public sealed class ScanTailorCanvasControl : Control
     public void SetSourceImage(BgraImage src)
     {
         _sourceBitmap?.Dispose();
-        _sourceBitmap = BgraImageToBitmap(src);
+        _sourceBitmap = BgraImageToPaddedPArgbBitmap(src, out _sourceHasAlpha);
         _imageWidth = src.Width;
         _imageHeight = src.Height;
         _autoFitPending = true;
@@ -367,14 +372,22 @@ public sealed class ScanTailorCanvasControl : Control
     {
         _deskewedBgraRef = deskewed;
         _deskewedBitmap?.Dispose();
-        _deskewedBitmap = BgraImageToBitmap(deskewed);
+        _deskewedBitmap = BgraImageToPaddedPArgbBitmap(deskewed, out _deskewedHasAlpha);
         Invalidate();
     }
 
     public void SetPreviewResultImage(BgraImage? preview)
     {
         _previewResultBitmap?.Dispose();
-        _previewResultBitmap = preview != null ? BgraImageToBitmap(preview) : null;
+        if (preview != null)
+        {
+            _previewResultBitmap = BgraImageToPaddedPArgbBitmap(preview, out _previewHasAlpha);
+        }
+        else
+        {
+            _previewResultBitmap = null;
+            _previewHasAlpha = false;
+        }
         Invalidate();
     }
 
@@ -426,35 +439,59 @@ public sealed class ScanTailorCanvasControl : Control
         Invalidate();
     }
 
-    public static unsafe Bitmap BgraImageToBitmap(BgraImage img)
+    /// <summary>
+    /// Surrounds the image with a 24px transparent (0x00000000) premultiplied-alpha border in Format32bppPArgb.
+    /// This shifts GDI+ DrawImage's aliased quad clip out into empty transparent air so HighQualityBilinear
+    /// smoothly antialiases all 4 outer edges of the rotated document across 1 full screen pixel at every zoom level.
+    /// </summary>
+    public static unsafe Bitmap BgraImageToPaddedPArgbBitmap(BgraImage img, out bool hasTransparency)
     {
-        Bitmap bmp = new(img.Width, img.Height, PixelFormat.Format32bppArgb);
+        int w = img.Width;
+        int h = img.Height;
+        int paddedW = w + BitmapPadPx * 2;
+        int paddedH = h + BitmapPadPx * 2;
+        bool foundAlpha = false;
+
+        Bitmap bmp = new(paddedW, paddedH, PixelFormat.Format32bppPArgb);
         BitmapData data = bmp.LockBits(
-            new Rectangle(0, 0, img.Width, img.Height),
+            new Rectangle(0, 0, paddedW, paddedH),
             ImageLockMode.WriteOnly,
-            PixelFormat.Format32bppArgb);
+            PixelFormat.Format32bppPArgb);
         try
         {
-            long rowBytes = (long)img.Width * sizeof(uint);
             byte* dstBase = (byte*)data.Scan0;
             int dstStride = data.Stride;
+            long totalBytes = (long)dstStride * paddedH;
+            new Span<byte>(dstBase, (int)totalBytes).Clear();
 
             fixed (uint* srcBase = img.Data)
             {
-                if (dstStride == rowBytes)
+                for (int y = 0; y < h; y++)
                 {
-                    long totalBytes = rowBytes * img.Height;
-                    Buffer.MemoryCopy(srcBase, dstBase, totalBytes, totalBytes);
-                }
-                else
-                {
-                    for (int y = 0; y < img.Height; y++)
+                    uint* srcRow = srcBase + (long)y * w;
+                    uint* dstRow = (uint*)(dstBase + (long)(y + BitmapPadPx) * dstStride) + BitmapPadPx;
+
+                    for (int x = 0; x < w; x++)
                     {
-                        Buffer.MemoryCopy(
-                            srcBase + (long)y * img.Width,
-                            dstBase + (long)y * dstStride,
-                            rowBytes,
-                            rowBytes);
+                        uint px = srcRow[x];
+                        uint a = px >> 24;
+                        if (a == 255)
+                        {
+                            dstRow[x] = px;
+                        }
+                        else if (a == 0)
+                        {
+                            foundAlpha = true;
+                            dstRow[x] = 0;
+                        }
+                        else
+                        {
+                            foundAlpha = true;
+                            uint b = ((px & 0xFF) * a + 127) / 255;
+                            uint g = (((px >> 8) & 0xFF) * a + 127) / 255;
+                            uint r = (((px >> 16) & 0xFF) * a + 127) / 255;
+                            dstRow[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                        }
                     }
                 }
             }
@@ -463,6 +500,8 @@ public sealed class ScanTailorCanvasControl : Control
         {
             bmp.UnlockBits(data);
         }
+
+        hasTransparency = foundAlpha;
         return bmp;
     }
 
@@ -896,17 +935,48 @@ public sealed class ScanTailorCanvasControl : Control
         Graphics g = e.Graphics;
         g.Clear(BackColor);
 
-        Bitmap? activeBmp = _showFinalPreview
-            ? (_previewResultBitmap ?? _deskewedBitmap ?? _sourceBitmap)
-            : (_activeTab == ActiveFilterTab.Deskew ? _sourceBitmap : (_deskewedBitmap ?? _sourceBitmap));
+        Bitmap? activeBmp;
+        bool activeHasAlpha;
+        if (_showFinalPreview)
+        {
+            if (_previewResultBitmap != null)
+            {
+                activeBmp = _previewResultBitmap;
+                activeHasAlpha = _previewHasAlpha;
+            }
+            else if (_deskewedBitmap != null)
+            {
+                activeBmp = _deskewedBitmap;
+                activeHasAlpha = _deskewedHasAlpha;
+            }
+            else
+            {
+                activeBmp = _sourceBitmap;
+                activeHasAlpha = _sourceHasAlpha;
+            }
+        }
+        else if (_activeTab == ActiveFilterTab.Deskew)
+        {
+            activeBmp = _sourceBitmap;
+            activeHasAlpha = _sourceHasAlpha;
+        }
+        else
+        {
+            activeBmp = _deskewedBitmap ?? _sourceBitmap;
+            activeHasAlpha = _deskewedBitmap != null ? _deskewedHasAlpha : _sourceHasAlpha;
+        }
 
         if (activeBmp == null)
         {
             return;
         }
 
-        // 1. Draw the page bitmap in viewport coordinates
-        DrawPageBitmap(g, activeBmp, rotateLiveForDeskew: !_showFinalPreview && _activeTab == ActiveFilterTab.Deskew);
+        // 1. Draw the page bitmap in viewport coordinates with antialiased outer edges
+        DrawPageBitmap(
+            g,
+            activeBmp,
+            activeHasAlpha,
+            rotateLiveForDeskew: !_showFinalPreview && _activeTab == ActiveFilterTab.Deskew);
 
         // 2. Draw interactive stage overlay
         if (_showFinalPreview)
@@ -931,18 +1001,22 @@ public sealed class ScanTailorCanvasControl : Control
         }
     }
 
-    private void DrawPageBitmap(Graphics g, Bitmap bmp, bool rotateLiveForDeskew)
+    private void DrawPageBitmap(Graphics g, Bitmap bmp, bool hasAlpha, bool rotateLiveForDeskew)
     {
         GraphicsState state = g.Save();
         try
         {
-            g.InterpolationMode = _zoom < 1.0f ? InterpolationMode.HighQualityBilinear : InterpolationMode.NearestNeighbor;
-            g.PixelOffsetMode = PixelOffsetMode.Half;
+            bool isTilted = rotateLiveForDeskew && System.Math.Abs(_deskewAngleDeg) > 1e-6;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = (_zoom < 2.5f || isTilted)
+                ? InterpolationMode.HighQualityBilinear
+                : InterpolationMode.NearestNeighbor;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
             PointF viewCenter = new(ClientSize.Width * 0.5f + _panOffset.X, ClientSize.Height * 0.5f + _panOffset.Y);
             g.TranslateTransform(viewCenter.X, viewCenter.Y);
             g.ScaleTransform(_zoom, _zoom);
-            if (rotateLiveForDeskew && System.Math.Abs(_deskewAngleDeg) > 1e-6)
+            if (isTilted)
             {
                 g.RotateTransform((float)_deskewAngleDeg);
             }
@@ -954,13 +1028,20 @@ public sealed class ScanTailorCanvasControl : Control
                 g.FillRectangle(shadow, 5f / _zoom, 6f / _zoom, _imageWidth, _imageHeight);
             }
 
-            // Checkerboard backdrop for transparent areas
-            using (HatchBrush checker = new(HatchStyle.LargeCheckerBoard, Color.FromArgb(205, 205, 205), Color.FromArgb(238, 238, 238)))
+            // Only draw checkerboard backdrop when image actually contains transparent pixels
+            if (hasAlpha)
             {
+                using HatchBrush checker = new(HatchStyle.LargeCheckerBoard, Color.FromArgb(205, 205, 205), Color.FromArgb(238, 238, 238));
                 g.FillRectangle(checker, 0, 0, _imageWidth, _imageHeight);
             }
 
-            g.DrawImage(bmp, 0, 0, _imageWidth, _imageHeight);
+            // Draw the 24px transparent-padded Format32bppPArgb bitmap so all 4 rotated edges are smoothly antialiased
+            g.DrawImage(
+                bmp,
+                -BitmapPadPx,
+                -BitmapPadPx,
+                _imageWidth + BitmapPadPx * 2,
+                _imageHeight + BitmapPadPx * 2);
         }
         finally
         {
@@ -997,19 +1078,12 @@ public sealed class ScanTailorCanvasControl : Control
             using SolidBrush dimBrush = new(Color.FromArgb(120, 10, 10, 14));
             g.FillRegion(dimBrush, dimRegion);
         }
-        else if (_contentBoxMode == BoxDetectMode.Manual && _contentRect.IsEmpty)
-        {
-            // Content Box explicitly deleted in Manual mode
-            using SolidBrush dimBrush = new(Color.FromArgb(135, 10, 10, 14));
-            g.FillRectangle(dimBrush, imgScreen);
-        }
 
         // 2. Draw Page Box (Orange #FF9F0A)
         if (hasPage)
         {
             RectangleF pageScr = RectImageToScreen(_pageRect);
 
-            // If Page Box extends outside scanned image (e.g. A4 210x297mm framing around smaller scan), draw subtle paper frame preview
             using (Pen outerDash = new(Color.FromArgb(90, 255, 159, 10), 1f) { DashStyle = DashStyle.Dash })
             {
                 DrawRuleOfThirdsTicks(g, pageScr, outerDash);
@@ -1066,12 +1140,10 @@ public sealed class ScanTailorCanvasControl : Control
         // If neither box is enabled yet, display a clean subtle Apple hint pill at top-center of viewport
         if (!hasPage && !hasContent)
         {
-            string hint = _contentBoxMode == BoxDetectMode.Manual && _contentRect.IsEmpty
-                ? "內容框已移除（右鍵或按 Ins 可重新建立內容框）"
-                : "請在右側啟用 Page Box（支援 A4 210×297 mm）或 Content Box（自動裁切黑邊與裝訂陰影）";
-            using Font f = new("Segoe UI", 8.75F, FontStyle.Regular);
+            const string hint = "請在右側選擇 Page Box（支援 Auto 與 Manual A4 210×297 mm）或 Content Box（Auto 自動框選正文）";
+            using Font f = new("Segoe UI", 8.25F, FontStyle.Bold);
             SizeF sz = g.MeasureString(hint, f);
-            PointF pos = new((ClientSize.Width - sz.Width - 20f) * 0.5f, 12f);
+            PointF pos = new((ClientSize.Width - (sz.Width + 28f)) * 0.5f, 12f);
             DrawFloatingPillBadge(g, hint, pos, Color.FromArgb(150, 150, 160), alignRight: false);
         }
     }
@@ -1149,18 +1221,20 @@ public sealed class ScanTailorCanvasControl : Control
         }
     }
 
-    private static void DrawFloatingPillBadge(Graphics g, string text, PointF anchor, Color accent, bool alignRight)
+    private void DrawFloatingPillBadge(Graphics g, string text, PointF anchor, Color accent, bool alignRight)
     {
         using Font font = new("Segoe UI", 8.25F, FontStyle.Bold);
         SizeF sz = g.MeasureString(text, font);
-        float w = sz.Width + 16f;
-        float h = 21f;
-        float x = alignRight ? (anchor.X - w) : anchor.X;
-        RectangleF pill = new(x, anchor.Y, w, h);
+        float w = sz.Width + 28f;
+        float h = 22f;
+        float rawX = alignRight ? (anchor.X - w) : anchor.X;
+        float x = System.Math.Clamp(rawX, 6f, System.Math.Max(6f, ClientSize.Width - w - 6f));
+        float y = System.Math.Clamp(anchor.Y, 6f, System.Math.Max(6f, ClientSize.Height - h - 6f));
+        RectangleF pill = new(x, y, w, h);
 
-        using (GraphicsPath path = AppleTheme.CreateRoundRect(pill, 10.5f))
-        using (SolidBrush bg = new(Color.FromArgb(220, 24, 24, 28)))
-        using (Pen border = new(Color.FromArgb(185, accent.R, accent.G, accent.B), 1.1f))
+        using (GraphicsPath path = AppleTheme.CreateRoundRect(pill, 11f))
+        using (SolidBrush bg = new(Color.FromArgb(228, 24, 24, 28)))
+        using (Pen border = new(Color.FromArgb(190, accent.R, accent.G, accent.B), 1.15f))
         {
             g.FillPath(bg, path);
             g.DrawPath(border, path);
@@ -1169,10 +1243,10 @@ public sealed class ScanTailorCanvasControl : Control
         // Accent dot on left
         using (SolidBrush dot = new(accent))
         {
-            g.FillEllipse(dot, pill.X + 6.5f, pill.Y + (h - 6f) * 0.5f, 6f, 6f);
+            g.FillEllipse(dot, pill.X + 7.5f, pill.Y + (h - 6f) * 0.5f, 6f, 6f);
         }
 
-        RectangleF textRect = new(pill.X + 15f, pill.Y, pill.Width - 18f, pill.Height);
+        RectangleF textRect = new(pill.X + 17f, pill.Y, pill.Width - 20f, pill.Height);
         using SolidBrush textBrush = new(AppleTheme.TextPrimary);
         using StringFormat sf = new()
         {
