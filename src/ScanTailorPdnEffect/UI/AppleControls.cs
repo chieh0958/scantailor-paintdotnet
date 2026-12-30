@@ -64,6 +64,21 @@ internal static class AppleTheme
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
     }
+
+    public static Color ResolveOpaqueBackColor(Control ctrl, Color fallback)
+    {
+        Control? p = ctrl.Parent;
+        while (p != null)
+        {
+            Color bc = p.BackColor;
+            if (bc.A == 255)
+            {
+                return bc;
+            }
+            p = p.Parent;
+        }
+        return fallback;
+    }
 }
 
 public enum AppleButtonStyle
@@ -158,7 +173,7 @@ public sealed class AppleCardPanel : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(Parent?.BackColor ?? AppleTheme.SidebarBg);
+        g.Clear(AppleTheme.ResolveOpaqueBackColor(this, AppleTheme.SidebarBg));
         if (ClientSize.Width <= 4 || ClientSize.Height <= 4)
         {
             return;
@@ -365,7 +380,7 @@ public sealed class AppleSegmentedControl : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(Parent?.BackColor ?? AppleTheme.CardBg);
+        g.Clear(AppleTheme.ResolveOpaqueBackColor(this, AppleTheme.CardBg));
         if (ClientSize.Width <= 6 || ClientSize.Height <= 6 || _items.Length == 0)
         {
             return;
@@ -423,7 +438,8 @@ public sealed class AppleSegmentedControl : Control
         }
 
         // Segment labels
-        using Font activeFont = new(Font.FontFamily, Font.Size, FontStyle.Bold);
+        Font baseFont = Font ?? DefaultFont;
+        using Font activeFont = new(baseFont, FontStyle.Bold);
         using SolidBrush activeText = new(Color.White);
         using SolidBrush inactiveText = new(AppleTheme.TextSecondary);
         using StringFormat sf = new()
@@ -440,7 +456,7 @@ public sealed class AppleSegmentedControl : Control
             bool active = i == _selectedIndex;
             g.DrawString(
                 _items[i],
-                active ? activeFont : Font,
+                active ? activeFont : baseFont,
                 active ? activeText : inactiveText,
                 textRect,
                 sf);
@@ -592,7 +608,7 @@ public sealed class AppleButton : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(Parent?.BackColor ?? AppleTheme.CardBg);
+        g.Clear(AppleTheme.ResolveOpaqueBackColor(this, AppleTheme.CardBg));
         if (ClientSize.Width <= 4 || ClientSize.Height <= 4)
         {
             return;
@@ -676,18 +692,24 @@ public sealed class AppleButton : Control
             g.DrawPath(borderPen, path);
         }
 
-        using Font drawFont = bold && !Font.Bold
-            ? new Font(Font.FontFamily, Font.Size, FontStyle.Bold)
-            : Font;
-        using SolidBrush textBrush = new(textCol);
-        using StringFormat sf = new()
+        if (!string.IsNullOrEmpty(Text))
         {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap,
-            Trimming = StringTrimming.EllipsisCharacter
-        };
-        g.DrawString(Text, drawFont, textBrush, rect, sf);
+            Font baseFont = Font ?? DefaultFont;
+            using Font? ownedBoldFont = (bold && !baseFont.Bold)
+                ? new Font(baseFont, FontStyle.Bold)
+                : null;
+            Font drawFont = ownedBoldFont ?? baseFont;
+
+            using SolidBrush textBrush = new(textCol);
+            using StringFormat sf = new()
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            };
+            g.DrawString(Text, drawFont, textBrush, rect, sf);
+        }
     }
 }
 
@@ -836,7 +858,7 @@ public sealed class AppleSlider : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(Parent?.BackColor ?? AppleTheme.CardBg);
+        g.Clear(AppleTheme.ResolveOpaqueBackColor(this, AppleTheme.CardBg));
         if (ClientSize.Width <= 18 || ClientSize.Height <= 8)
         {
             return;
@@ -968,7 +990,7 @@ public sealed class AppleToggleSwitch : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(Parent?.BackColor ?? AppleTheme.CardBg);
+        g.Clear(AppleTheme.ResolveOpaqueBackColor(this, AppleTheme.CardBg));
         if (ClientSize.Width <= 40 || ClientSize.Height <= 10)
         {
             return;
@@ -988,11 +1010,11 @@ public sealed class AppleToggleSwitch : Control
 
         using (GraphicsPath path = AppleTheme.CreateRoundRect(pillRect, swH * 0.5f))
         using (SolidBrush brush = new(trackCol))
-        using (Pen border = new(_checked ? Color.Transparent : Color.FromArgb(75, 75, 82), 1f))
         {
             g.FillPath(brush, path);
             if (!_checked)
             {
+                using Pen border = new(Color.FromArgb(75, 75, 82), 1f);
                 g.DrawPath(border, path);
             }
         }
@@ -1011,15 +1033,19 @@ public sealed class AppleToggleSwitch : Control
             g.FillEllipse(knobBrush, knobRect);
         }
 
-        RectangleF labelRect = new(0f, 0f, swX - 8f, ClientSize.Height);
-        using SolidBrush textBrush = new(Enabled ? AppleTheme.TextPrimary : AppleTheme.TextMuted);
-        using StringFormat sf = new()
+        if (!string.IsNullOrEmpty(Text))
         {
-            Alignment = StringAlignment.Near,
-            LineAlignment = StringAlignment.Center,
-            FormatFlags = StringFormatFlags.NoWrap,
-            Trimming = StringTrimming.EllipsisCharacter
-        };
-        g.DrawString(Text, Font, textBrush, labelRect, sf);
+            Font drawFont = Font ?? DefaultFont;
+            RectangleF labelRect = new(0f, 0f, swX - 8f, ClientSize.Height);
+            using SolidBrush textBrush = new(Enabled ? AppleTheme.TextPrimary : AppleTheme.TextMuted);
+            using StringFormat sf = new()
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            };
+            g.DrawString(Text, drawFont, textBrush, labelRect, sf);
+        }
     }
 }

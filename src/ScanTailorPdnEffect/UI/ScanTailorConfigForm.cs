@@ -954,7 +954,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             AutoSize = true,
             WrapContents = false,
             FlowDirection = FlowDirection.LeftToRight,
-            BackColor = Color.Transparent
+            BackColor = AppleTheme.ToolbarBg
         };
 
         _stageSegmented = new AppleSegmentedControl
@@ -1002,7 +1002,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             AutoSize = true,
             WrapContents = false,
             FlowDirection = FlowDirection.LeftToRight,
-            BackColor = Color.Transparent
+            BackColor = AppleTheme.ToolbarBg
         };
 
         _zoomOutBtn = new AppleButton { Text = "−", Size = new Size(30, 30), ButtonStyle = AppleButtonStyle.Subtle, Margin = new Padding(0, 1, 4, 0) };
@@ -1376,6 +1376,10 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         };
         _pageManualOptionsPanel.Paint += (_, e) =>
         {
+            if (_pageManualOptionsPanel.Width <= 12 || _pageManualOptionsPanel.Height <= 16)
+            {
+                return;
+            }
             AppleTheme.ConfigureHighQuality(e.Graphics);
             RectangleF boxRect = new(0.5f, 8f, _pageManualOptionsPanel.Width - 1.5f, _pageManualOptionsPanel.Height - 9f);
             using GraphicsPath path = AppleTheme.CreateRoundRect(boxRect, 8f);
