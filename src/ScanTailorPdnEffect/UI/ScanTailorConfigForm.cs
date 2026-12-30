@@ -30,23 +30,24 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
     private bool _suppressUiEvents;
     private DeskewMode _deskewMode = DeskewMode.Auto;
     private double _lastSkewConfidence;
+    private SkewResult? _cachedInitialAutoSkew;
 
     // Top bar controls
-    private Button _tabDeskewBtn = null!;
-    private Button _tabDewarpBtn = null!;
-    private CheckBox _previewResultToggle = null!;
-    private Button _zoomOutBtn = null!;
-    private Button _zoom100Btn = null!;
-    private Button _zoomInBtn = null!;
-    private Button _zoomFitBtn = null!;
-    private Label _zoomLabel = null!;
+    private Button? _tabDeskewBtn;
+    private Button? _tabDewarpBtn;
+    private CheckBox? _previewResultToggle;
+    private Button? _zoomOutBtn;
+    private Button? _zoom100Btn;
+    private Button? _zoomInBtn;
+    private Button? _zoomFitBtn;
+    private Label? _zoomLabel;
 
     // Main interactive canvas
     private ScanTailorCanvasControl _canvas = null!;
 
     // Status bar
-    private Label _statusTipLabel = null!;
-    private Label _coordLabel = null!;
+    private Label? _statusTipLabel;
+    private Label? _coordLabel;
 
     // Right sidebar — Deskew section (matching deskew::OptionsWidget)
     private Button _deskewAutoBtn = null!;
@@ -80,8 +81,11 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
     // Debounce timer for live Paint.NET canvas token updates & preview rebuilds
     private Timer _syncTimer = null!;
 
+    protected override bool UseAppThemeColorsDefault => false;
+
     public ScanTailorConfigForm()
     {
+        UseAppThemeColors = false;
         InitializeLayout();
     }
 
@@ -108,14 +112,25 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
 
         if (Token is ScanTailorConfigToken current && !current.Initialized && _sourceImage != null)
         {
-            RunAutoDeskew(updateCanvasAndToken: false);
-            DistortionModel defaultModel = DistortionModel.CreateDefault(_sourceImage.Width, _sourceImage.Height);
-            _canvas.SetDistortionModel(defaultModel);
+            SkewResult res = GetOrComputeInitialAutoSkew();
+            _lastSkewConfidence = res.Confidence;
+            _deskewMode = DeskewMode.Auto;
+            double angle = res.IsConfident ? res.DeskewAngleDeg : 0.0;
+            SetAngleInternal(angle, switchToManual: false);
+            UpdateSkewConfidenceText();
+
+            DistortionModel curModel = _canvas.GetDistortionModel();
+            if (!curModel.IsValid())
+            {
+                _canvas.SetDistortionModel(DistortionModel.CreateDefault(_sourceImage.Width, _sourceImage.Height));
+            }
+
             RebuildDeskewedImageIfNeeded();
             UpdateTokenFromDialog();
         }
 
         _canvas.FitToViewport();
+        _canvas.Focus();
     }
 
     protected override void OnUpdateDialogFromToken(ScanTailorConfigToken token)
@@ -133,8 +148,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             double angle = token.DeskewAngleDeg;
             if (!token.Initialized && token.DeskewMode == DeskewMode.Auto)
             {
-                SkewFinder finder = new();
-                SkewResult res = finder.EstimateDeskewAngle(_sourceImage, _dpiX, _dpiY);
+                SkewResult res = GetOrComputeInitialAutoSkew();
                 _lastSkewConfidence = res.Confidence;
                 angle = res.IsConfident ? res.DeskewAngleDeg : 0.0;
             }
@@ -200,6 +214,23 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         base.OnDispose(disposing);
     }
 
+    private SkewResult GetOrComputeInitialAutoSkew()
+    {
+        if (_cachedInitialAutoSkew.HasValue)
+        {
+            return _cachedInitialAutoSkew.Value;
+        }
+        if (_sourceImage == null)
+        {
+            return new SkewResult(0.0, 0.0);
+        }
+
+        SkewFinder finder = new();
+        SkewResult res = finder.EstimateDeskewAngle(_sourceImage, _dpiX, _dpiY);
+        _cachedInitialAutoSkew = res;
+        return res;
+    }
+
     private void EnsureSourceImageLoaded()
     {
         if (_sourceImage != null || Environment == null)
@@ -209,13 +240,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
 
         ColorBgra32 sec = Environment.SecondaryColor.GetBgra32(Environment.Document.ColorContext);
         _secondaryColor = new Bgra32(sec.B, sec.G, sec.R, sec.A);
-
-        var res = Environment.Document.Resolution;
-        if (res.X > 10 && res.Y > 10)
-        {
-            _dpiX = res.X;
-            _dpiY = res.Y;
-        }
+        (_dpiX, _dpiY) = ScanTailorEffect.ExtractDpi(Environment.Document.Resolution);
 
         _sourceImage = ScanTailorEffect.ExtractSourceBgraImage(Environment);
         _autoPaperColor = _sourceImage.EstimateBackgroundColor();
@@ -402,6 +427,29 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         }
     }
 
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.Handled || ActiveControl is NumericUpDown)
+        {
+            return;
+        }
+
+        if (_canvas.ActiveTab == ActiveFilterTab.Deskew && !_canvas.ShowFinalPreview)
+        {
+            if (e.KeyCode == Keys.Oemcomma)
+            {
+                ApplyAngleStep(-0.10);
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.OemPeriod)
+            {
+                ApplyAngleStep(+0.10);
+                e.Handled = true;
+            }
+        }
+    }
+
     private void InitializeLayout()
     {
         SuspendLayout();
@@ -418,35 +466,13 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         _syncTimer = new Timer { Interval = 140 };
         _syncTimer.Tick += OnSyncTimerTick;
 
-        // Root layout: Left workspace (Top toolbar + Canvas + Bottom status) | Right sidebar (310px)
-        TableLayoutPanel root = new()
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            BackColor = Color.FromArgb(32, 34, 38)
-        };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 316F));
-
-        // Left workspace
-        TableLayoutPanel leftWorkspace = new()
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 3,
-            Margin = new Padding(0)
-        };
-        leftWorkspace.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
-        leftWorkspace.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-        leftWorkspace.RowStyles.Add(new RowStyle(SizeType.Absolute, 28F));
-
-        // Top Stage & Zoom Toolbar
+        // Build all child panels and controls FIRST so no layout/resize event ever sees an uninitialized control
         Panel topBar = BuildTopToolbar();
-        leftWorkspace.Controls.Add(topBar, 0, 0);
-
-        // Center Interactive Canvas
+        Panel statusBar = BuildStatusBar();
+        Panel rightSidebar = BuildRightSidebar();
         _canvas = new ScanTailorCanvasControl { Dock = DockStyle.Fill };
+
+        // Wire canvas events AFTER all labels/controls exist
         _canvas.DeskewAngleDragging += (_, angle) =>
         {
             SetAngleInternal(angle, switchToManual: true);
@@ -476,21 +502,54 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             }
             ScheduleTokenSync();
         };
-        _canvas.StatusTipChanged += (_, tip) => _statusTipLabel.Text = tip;
+        _canvas.StatusTipChanged += (_, tip) =>
+        {
+            if (_statusTipLabel != null)
+            {
+                _statusTipLabel.Text = tip;
+            }
+        };
         _canvas.ViewportChanged += (_, _) =>
         {
-            _zoomLabel.Text = $"{_canvas.Zoom * 100f:F0}%";
-            var pt = _canvas.LastMouseImageCoord;
-            _coordLabel.Text = $"X: {pt.X:F0}, Y: {pt.Y:F0}";
+            if (_zoomLabel != null)
+            {
+                _zoomLabel.Text = $"{_canvas.Zoom * 100f:F0}%";
+            }
+            if (_coordLabel != null)
+            {
+                var pt = _canvas.LastMouseImageCoord;
+                _coordLabel.Text = $"X: {pt.X:F0}, Y: {pt.Y:F0}";
+            }
         };
+
+        // Root layout: Left workspace (Top toolbar + Canvas + Bottom status) | Right sidebar (316px)
+        TableLayoutPanel root = new()
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.FromArgb(32, 34, 38)
+        };
+        root.SuspendLayout();
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 316F));
+
+        // Left workspace
+        TableLayoutPanel leftWorkspace = new()
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 3,
+            Margin = new Padding(0)
+        };
+        leftWorkspace.SuspendLayout();
+        leftWorkspace.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+        leftWorkspace.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+        leftWorkspace.RowStyles.Add(new RowStyle(SizeType.Absolute, 28F));
+
+        leftWorkspace.Controls.Add(topBar, 0, 0);
         leftWorkspace.Controls.Add(_canvas, 0, 1);
-
-        // Bottom Status Bar
-        Panel statusBar = BuildStatusBar();
         leftWorkspace.Controls.Add(statusBar, 0, 2);
-
-        // Right Options Sidebar
-        Panel rightSidebar = BuildRightSidebar();
 
         root.Controls.Add(leftWorkspace, 0, 0);
         root.Controls.Add(rightSidebar, 1, 0);
@@ -500,6 +559,9 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         CancelButton = _cancelBtn;
 
         RefreshToggleButtonStyles();
+
+        leftWorkspace.ResumeLayout(performLayout: false);
+        root.ResumeLayout(performLayout: false);
         ResumeLayout(performLayout: true);
     }
 
@@ -1034,7 +1096,7 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
             RebuildDeskewedImageIfNeeded();
         }
         _canvas.ActiveTab = tab;
-        if (_previewResultToggle.Checked)
+        if (_previewResultToggle is { Checked: true })
         {
             _previewResultToggle.Checked = false;
         }
@@ -1055,9 +1117,12 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         StyleActiveButton(_tabDeskewBtn, !_canvas.ShowFinalPreview && _canvas.ActiveTab == ActiveFilterTab.Deskew);
         StyleActiveButton(_tabDewarpBtn, !_canvas.ShowFinalPreview && _canvas.ActiveTab == ActiveFilterTab.Dewarping);
 
-        _previewResultToggle.BackColor = _previewResultToggle.Checked
-            ? Color.FromArgb(16, 130, 85)
-            : Color.FromArgb(45, 48, 55);
+        if (_previewResultToggle != null)
+        {
+            _previewResultToggle.BackColor = _previewResultToggle.Checked
+                ? Color.FromArgb(16, 130, 85)
+                : Color.FromArgb(45, 48, 55);
+        }
 
         StyleActiveButton(_deskewAutoBtn, _deskewMode == DeskewMode.Auto);
         StyleActiveButton(_deskewManualBtn, _deskewMode == DeskewMode.Manual);
@@ -1068,8 +1133,9 @@ public sealed class ScanTailorConfigForm : EffectConfigForm<ScanTailorEffect, Sc
         StyleActiveButton(_dewarpMarginalBtn, _canvas.DewarpingMode == DewarpingMode.Marginal);
     }
 
-    private static void StyleActiveButton(Button btn, bool active)
+    private static void StyleActiveButton(Button? btn, bool active)
     {
+        if (btn == null) return;
         btn.BackColor = active ? Color.FromArgb(0, 108, 212) : Color.FromArgb(50, 54, 62);
         btn.ForeColor = active ? Color.White : Color.FromArgb(220, 225, 235);
         btn.FlatAppearance.BorderColor = active ? Color.FromArgb(60, 165, 255) : Color.FromArgb(78, 84, 96);

@@ -12,9 +12,9 @@
     <GenerateDependencyFile>false</GenerateDependencyFile>
     <AssemblyName>ScanTailorPdnEffect</AssemblyName>
     <RootNamespace>ScanTailorPdnEffect</RootNamespace>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Version>1.0.1</Version>
+    <FileVersion>1.0.1.0</FileVersion>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
     <Authors>chieh0958</Authors>
     <Description>ScanTailor Advanced Deskew &amp; Cylindrical Dewarping interactive plugin for Paint.NET 5.2+</Description>
   </PropertyGroup>

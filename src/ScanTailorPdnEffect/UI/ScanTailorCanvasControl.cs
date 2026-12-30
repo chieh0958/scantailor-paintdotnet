@@ -284,7 +284,7 @@ public sealed class ScanTailorCanvasControl : Control
         Invalidate();
     }
 
-    public static Bitmap BgraImageToBitmap(BgraImage img)
+    public static unsafe Bitmap BgraImageToBitmap(BgraImage img)
     {
         Bitmap bmp = new(img.Width, img.Height, PixelFormat.Format32bppArgb);
         BitmapData data = bmp.LockBits(
@@ -293,18 +293,27 @@ public sealed class ScanTailorCanvasControl : Control
             PixelFormat.Format32bppArgb);
         try
         {
-            int rowBytes = img.Width * 4;
-            if (data.Stride == rowBytes)
+            long rowBytes = (long)img.Width * sizeof(uint);
+            byte* dstBase = (byte*)data.Scan0;
+            int dstStride = data.Stride;
+
+            fixed (uint* srcBase = img.Data)
             {
-                Marshal.Copy((int[])(object)img.Data, 0, data.Scan0, img.Data.Length);
-            }
-            else
-            {
-                int[] signedView = (int[])(object)img.Data;
-                for (int y = 0; y < img.Height; y++)
+                if (dstStride == rowBytes)
                 {
-                    IntPtr dstRow = IntPtr.Add(data.Scan0, y * data.Stride);
-                    Marshal.Copy(signedView, y * img.Width, dstRow, img.Width);
+                    long totalBytes = rowBytes * img.Height;
+                    Buffer.MemoryCopy(srcBase, dstBase, totalBytes, totalBytes);
+                }
+                else
+                {
+                    for (int y = 0; y < img.Height; y++)
+                    {
+                        Buffer.MemoryCopy(
+                            srcBase + (long)y * img.Width,
+                            dstBase + (long)y * dstStride,
+                            rowBytes,
+                            rowBytes);
+                    }
                 }
             }
         }

@@ -68,12 +68,7 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
             _secondaryColor = new Bgra32(sec.B, sec.G, sec.R, sec.A);
         }
 
-        var res = effectEnv.Document.Resolution;
-        if (res.X > 10 && res.Y > 10)
-        {
-            _dpiX = res.X;
-            _dpiY = res.Y;
-        }
+        (_dpiX, _dpiY) = ExtractDpi(effectEnv.Document.Resolution);
 
         _sourceBgra = ExtractSourceBgraImage(effectEnv);
         _cachedAutoPaperColor = _sourceBgra.EstimateBackgroundColor();
@@ -81,6 +76,25 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
         _cachedOutput = null;
 
         base.OnInitializeRenderInfo(renderInfo);
+    }
+
+    internal static (double DpiX, double DpiY) ExtractDpi(Resolution res)
+    {
+        double dx = res.X;
+        double dy = res.Y;
+        if (res.Units == MeasurementUnit.Centimeter)
+        {
+            dx *= 2.54;
+            dy *= 2.54;
+        }
+        else if (res.Units != MeasurementUnit.Inch)
+        {
+            return (300.0, 300.0);
+        }
+
+        return (dx is >= 36.0 and <= 4800.0 && dy is >= 36.0 and <= 4800.0)
+            ? (dx, dy)
+            : (300.0, 300.0);
     }
 
     protected override void OnSetToken(ScanTailorConfigToken? newToken)

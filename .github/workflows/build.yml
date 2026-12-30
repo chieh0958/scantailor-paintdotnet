@@ -34,11 +34,12 @@ jobs:
       - name: Package Plugin ZIP
         shell: pwsh
         run: |
+          $tag = if ("${{ github.ref }}" -like "refs/tags/*") { "${{ github.ref_name }}" } else { "latest" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll dist/
           Copy-Item README.md dist/
           Copy-Item LICENSE dist/
-          Compress-Archive -Path dist/ScanTailorPdnEffect.dll, dist/README.md, dist/LICENSE -DestinationPath ScanTailorPdnEffect-v1.0.0.zip -Force
+          Compress-Archive -Path dist/ScanTailorPdnEffect.dll, dist/README.md, dist/LICENSE -DestinationPath "dist/ScanTailorPdnEffect-$tag.zip" -Force
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
@@ -46,7 +47,7 @@ jobs:
           name: ScanTailorPdnEffect
           path: |
             src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll
-            ScanTailorPdnEffect-v1.0.0.zip
+            dist/ScanTailorPdnEffect-*.zip
 
       - name: Publish GitHub Release Assets on Tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -54,7 +55,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ github.ref_name }}" ScanTailorPdnEffect-v1.0.0.zip src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll --clobber
+          $zipPath = "dist/ScanTailorPdnEffect-${{ github.ref_name }}.zip"
+          $dllPath = "src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll"
+          gh release upload "${{ github.ref_name }}" $zipPath $dllPath --clobber
           if ($LASTEXITCODE -ne 0) {
-            gh release create "${{ github.ref_name }}" ScanTailorPdnEffect-v1.0.0.zip src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll --title "${{ github.ref_name }} — ScanTailor Deskew & Dewarp for Paint.NET 5.2+" --generate-notes
+            gh release create "${{ github.ref_name }}" $zipPath $dllPath --title "${{ github.ref_name }} — ScanTailor Deskew & Dewarp for Paint.NET 5.2+" --generate-notes
           }
