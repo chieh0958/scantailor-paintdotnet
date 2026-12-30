@@ -1,0 +1,235 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Reflection;
+using PaintDotNet;
+using PaintDotNet.ComponentModel;
+using PaintDotNet.Effects;
+using PaintDotNet.Imaging;
+using PaintDotNet.Rendering;
+using ScanTailor.Core;
+using ScanTailor.Core.Deskew;
+using ScanTailor.Core.Dewarping;
+using ScanTailor.Core.ImageProc;
+using ScanTailorPdnEffect.UI;
+
+namespace ScanTailorPdnEffect;
+
+public sealed class ScanTailorPluginSupportInfo : IPluginSupportInfo
+{
+    private static readonly Uri StaticWebsiteUri = new("https://github.com/4lex4/scantailor-advanced");
+
+    public string DisplayName => "ScanTailor Deskew & Dewarp";
+    public string Author => "chieh0958 (based on ScanTailor Advanced)";
+    public string Copyright => "GPLv3 — Ported from ScanTailor Advanced";
+    public Version Version => typeof(ScanTailorEffect).Assembly.GetName().Version ?? new Version(1, 0, 0, 0);
+    public Uri WebsiteUri => StaticWebsiteUri;
+}
+
+[PluginSupportInfo(typeof(ScanTailorPluginSupportInfo))]
+public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
+{
+    private readonly object _renderCacheLock = new();
+    private BgraImage? _sourceBgra;
+    private Bgra32 _cachedAutoPaperColor = Bgra32.White;
+    private Bgra32 _secondaryColor = Bgra32.White;
+    private double _dpiX = 300.0;
+    private double _dpiY = 300.0;
+
+    private string? _cachedSignature;
+    private BgraImage? _cachedOutput;
+
+    public static string StaticName => "ScanTailor 自動糾偏與曲面展平 (Deskew & Dewarp)";
+    public static Bitmap StaticIcon => CreatePluginIcon();
+
+    public ScanTailorEffect()
+        : base(
+            StaticName,
+            StaticIcon,
+            SubmenuNames.Distort,
+            BitmapEffectOptions.Create() with
+            {
+                IsConfigurable = true
+            })
+    {
+    }
+
+    protected override IEffectConfigForm OnCreateConfigForm() => new ScanTailorConfigForm();
+
+    protected override void OnInitializeRenderInfo(IBitmapEffectRenderInfo renderInfo)
+    {
+        renderInfo.OutputPixelFormat = PixelFormats.Bgra32;
+        renderInfo.Schedule = BitmapEffectRenderingSchedule.SquareTiles;
+
+        IEffectEnvironment effectEnv = ((IEffect)this).Environment;
+        using (IEffectEnvironment2 env2 = effectEnv.CreateRef<IEffectEnvironment2>())
+        {
+            ColorBgra32 sec = env2.SecondaryColor.GetBgra32(env2.Document.ColorContext);
+            _secondaryColor = new Bgra32(sec.B, sec.G, sec.R, sec.A);
+        }
+
+        var res = effectEnv.Document.Resolution;
+        if (res.X > 10 && res.Y > 10)
+        {
+            _dpiX = res.X;
+            _dpiY = res.Y;
+        }
+
+        _sourceBgra = ExtractSourceBgraImage(effectEnv);
+        _cachedAutoPaperColor = _sourceBgra.EstimateBackgroundColor();
+        _cachedSignature = null;
+        _cachedOutput = null;
+
+        base.OnInitializeRenderInfo(renderInfo);
+    }
+
+    protected override void OnSetToken(ScanTailorConfigToken? newToken)
+    {
+        base.OnSetToken(newToken);
+        if (newToken == null || _sourceBgra == null)
+        {
+            return;
+        }
+
+        // If invoked via Ctrl+F (Repeat Effect) before dialog initialization, run Auto Deskew automatically!
+        double deskewAngle = newToken.DeskewAngleDeg;
+        if (!newToken.Initialized && newToken.DeskewMode == DeskewMode.Auto)
+        {
+            SkewFinder finder = new();
+            SkewResult skew = finder.EstimateDeskewAngle(_sourceBgra, _dpiX, _dpiY);
+            deskewAngle = skew.IsConfident ? skew.DeskewAngleDeg : 0.0;
+        }
+
+        string sig = $"{deskewAngle:F4}|{newToken.ComputeRenderSignature()}";
+        lock (_renderCacheLock)
+        {
+            if (_cachedOutput != null && _cachedSignature == sig)
+            {
+                return;
+            }
+
+            Bgra32 bgColor = ScanTailorPipeline.ResolveBackgroundColor(
+                _sourceBgra,
+                newToken.BackgroundFillMode,
+                _secondaryColor,
+                _cachedAutoPaperColor);
+
+            DistortionModel? model = newToken.DewarpingMode == DewarpingMode.Off
+                ? null
+                : newToken.BuildDistortionModel();
+
+            if (newToken.DewarpingMode != DewarpingMode.Off && (model == null || !model.IsValid()))
+            {
+                BgraImage deskewedTemp = System.Math.Abs(deskewAngle) > 1e-4
+                    ? RasterDeskewer.Rotate(_sourceBgra, deskewAngle, bgColor)
+                    : _sourceBgra;
+                model = AutoDewarpTracer.BuildAutoModel(deskewedTemp, newToken.DewarpingMode, newToken.DepthPerception);
+            }
+
+            _cachedOutput = ScanTailorPipeline.Process(
+                _sourceBgra,
+                deskewAngle,
+                newToken.DewarpingMode,
+                model,
+                newToken.DepthPerception,
+                bgColor,
+                newToken.ClearOutsideDewarpBounds,
+                highQualityDeskew: true);
+            _cachedSignature = sig;
+        }
+    }
+
+    protected override unsafe void OnRender(IBitmapEffectOutput output)
+    {
+        using IBitmapLock<ColorBgra32> outLock = output.LockBgra32();
+        RegionPtr<ColorBgra32> outRegion = outLock.AsRegionPtr();
+
+        BgraImage? rendered;
+        lock (_renderCacheLock)
+        {
+            rendered = _cachedOutput ?? _sourceBgra;
+        }
+
+        if (rendered == null)
+        {
+            return;
+        }
+
+        RectInt32 bounds = output.Bounds;
+        int imgW = rendered.Width;
+        int imgH = rendered.Height;
+        uint[] srcData = rendered.Data;
+
+        for (int dy = 0; dy < outRegion.Height; dy++)
+        {
+            if (IsCancelRequested) return;
+            int sy = bounds.Top + dy;
+            if ((uint)sy >= (uint)imgH) continue;
+
+            int srcRow = sy * imgW;
+            var dstRow = outRegion.Rows[dy];
+            for (int dx = 0; dx < outRegion.Width; dx++)
+            {
+                int sx = bounds.Left + dx;
+                if ((uint)sx < (uint)imgW)
+                {
+                    dstRow[dx] = ColorBgra32.FromUInt32(srcData[srcRow + sx]);
+                }
+            }
+        }
+    }
+
+    internal static unsafe BgraImage ExtractSourceBgraImage(IEffectEnvironment env)
+    {
+        SizeInt32 size = env.Document.Size;
+        int w = size.Width;
+        int h = size.Height;
+        BgraImage img = new(w, h);
+
+        using IEffectInputBitmap<ColorBgra32> srcInput = env.GetSourceBitmapBgra32();
+        using IBitmapLock<ColorBgra32> srcLock = srcInput.Lock(new RectInt32(0, 0, w, h));
+
+        byte* basePtr = (byte*)srcLock.Buffer;
+        int stride = srcLock.BufferStride;
+        fixed (uint* dstBase = img.Data)
+        {
+            for (int y = 0; y < h; y++)
+            {
+                uint* srcRow = (uint*)(basePtr + (long)y * stride);
+                uint* dstRow = dstBase + (long)y * w;
+                Buffer.MemoryCopy(srcRow, dstRow, (long)w * sizeof(uint), (long)w * sizeof(uint));
+            }
+        }
+
+        return img;
+    }
+
+    private static Bitmap CreatePluginIcon()
+    {
+        Bitmap bmp = new(16, 16);
+        using Graphics g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+
+        // White page card tilted slightly + ScanTailor blue alignment grid & aqua sphere
+        using (SolidBrush paper = new(Color.FromArgb(245, 248, 255)))
+        using (Pen border = new(Color.FromArgb(70, 90, 140), 1f))
+        {
+            g.FillRectangle(paper, 2, 1, 12, 14);
+            g.DrawRectangle(border, 2, 1, 11, 13);
+        }
+
+        using (Pen gridPen = new(Color.FromArgb(180, 0, 0, 209), 1f))
+        {
+            g.DrawLine(gridPen, 1, 8, 14, 8);
+            g.DrawLine(gridPen, 8, 1, 8, 14);
+        }
+
+        using (SolidBrush aqua = new(Color.FromArgb(0, 165, 255)))
+        {
+            g.FillEllipse(aqua, 11, 5, 5, 5);
+        }
+
+        return bmp;
+    }
+}

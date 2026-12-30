@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AssemblyName>ScanTailorPdnEffect</AssemblyName>
+    <RootNamespace>ScanTailorPdnEffect</RootNamespace>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Authors>chieh0958</Authors>
+    <Description>ScanTailor Advanced Deskew &amp; Cylindrical Dewarping interactive plugin for Paint.NET 5.2+</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Paint.NET.Plugin.SDK" Version="5.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\ScanTailor.Core\**\*.cs" Exclude="..\ScanTailor.Core\obj\**;..\ScanTailor.Core\bin\**" LinkBase="Core" />
+  </ItemGroup>
+
+</Project>

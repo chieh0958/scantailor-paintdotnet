@@ -1,0 +1,54 @@
+name: Build & Test Paint.NET Plugin
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+          dotnet-quality: 'preview'
+
+      - name: Run ScanTailor.Core Verification Tests
+        run: dotnet run --project tests/ScanTailor.Core.Tests/ScanTailor.Core.Tests.csproj -c Release
+
+      - name: Build ScanTailorPdnEffect.dll (Release)
+        run: dotnet build src/ScanTailorPdnEffect/ScanTailorPdnEffect.csproj -c Release
+
+      - name: Package Plugin ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll dist/
+          Copy-Item README.md dist/
+          Copy-Item LICENSE dist/
+          Compress-Archive -Path dist/ScanTailorPdnEffect.dll, dist/README.md, dist/LICENSE -DestinationPath ScanTailorPdnEffect-v1.0.0.zip -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScanTailorPdnEffect
+          path: |
+            src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll
+            ScanTailorPdnEffect-v1.0.0.zip
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" ScanTailorPdnEffect-v1.0.0.zip src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll --clobber || `
+          gh release create "${{ github.ref_name }}" ScanTailorPdnEffect-v1.0.0.zip src/ScanTailorPdnEffect/bin/Release/net11.0-windows/ScanTailorPdnEffect.dll --title "${{ github.ref_name }}" --generate-notes
