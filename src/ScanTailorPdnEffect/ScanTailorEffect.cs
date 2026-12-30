@@ -1,7 +1,6 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Reflection;
 using PaintDotNet;
 using PaintDotNet.ComponentModel;
 using PaintDotNet.Effects;
@@ -11,18 +10,20 @@ using ScanTailor.Core;
 using ScanTailor.Core.Deskew;
 using ScanTailor.Core.Dewarping;
 using ScanTailor.Core.ImageProc;
+using ScanTailor.Core.Math;
+using ScanTailor.Core.SelectContent;
 using ScanTailorPdnEffect.UI;
 
 namespace ScanTailorPdnEffect;
 
 public sealed class ScanTailorPluginSupportInfo : IPluginSupportInfo
 {
-    private static readonly Uri StaticWebsiteUri = new("https://github.com/4lex4/scantailor-advanced");
+    private static readonly Uri StaticWebsiteUri = new("https://github.com/chieh0958/scantailor-paintdotnet");
 
-    public string DisplayName => "ScanTailor Deskew & Dewarp";
+    public string DisplayName => "ScanTailor Deskew, Select Content & Dewarp";
     public string Author => "chieh0958 (based on ScanTailor Advanced)";
     public string Copyright => "GPLv3 — Ported from ScanTailor Advanced";
-    public Version Version => typeof(ScanTailorEffect).Assembly.GetName().Version ?? new Version(1, 0, 0, 0);
+    public Version Version => typeof(ScanTailorEffect).Assembly.GetName().Version ?? new Version(1, 1, 0, 0);
     public Uri WebsiteUri => StaticWebsiteUri;
 }
 
@@ -39,7 +40,7 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
     private string? _cachedSignature;
     private BgraImage? _cachedOutput;
 
-    public static string StaticName => "ScanTailor 自動糾偏與曲面展平 (Deskew & Dewarp)";
+    public static string StaticName => "ScanTailor 自動糾偏・內容選取與曲面展平";
     public static Bitmap StaticIcon => CreatePluginIcon();
 
     public ScanTailorEffect()
@@ -105,12 +106,15 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
             return;
         }
 
-        // If invoked via Ctrl+F (Repeat Effect) before dialog initialization, run Auto Deskew automatically!
+        double effDpiX = newToken.EffectiveDpiX > 10.0 ? newToken.EffectiveDpiX : _dpiX;
+        double effDpiY = newToken.EffectiveDpiY > 10.0 ? newToken.EffectiveDpiY : _dpiY;
+
+        // If invoked via Ctrl+F (Repeat Effect) before dialog initialization, run Auto Deskew automatically
         double deskewAngle = newToken.DeskewAngleDeg;
         if (!newToken.Initialized && newToken.DeskewMode == DeskewMode.Auto)
         {
             SkewFinder finder = new();
-            SkewResult skew = finder.EstimateDeskewAngle(_sourceBgra, _dpiX, _dpiY);
+            SkewResult skew = finder.EstimateDeskewAngle(_sourceBgra, effDpiX, effDpiY);
             deskewAngle = skew.IsConfident ? skew.DeskewAngleDeg : 0.0;
         }
 
@@ -128,16 +132,43 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
                 _secondaryColor,
                 _cachedAutoPaperColor);
 
+            BgraImage? deskewedTemp = null;
+            BgraImage GetDeskewedTemp() =>
+                deskewedTemp ??= (System.Math.Abs(deskewAngle) > 1e-4
+                    ? RasterDeskewer.Rotate(_sourceBgra, deskewAngle, bgColor)
+                    : _sourceBgra);
+
+            SelectContentOptions? selectContentOpts = null;
+            if (newToken.PageBoxMode != BoxDetectMode.Disabled || newToken.ContentBoxMode != BoxDetectMode.Disabled)
+            {
+                Rect2d pageRect = newToken.PageRect;
+                if (newToken.PageBoxMode == BoxDetectMode.Auto && (!newToken.Initialized || pageRect.IsEmpty))
+                {
+                    pageRect = SelectContentFinder.FindPageBox(GetDeskewedTemp(), effDpiX, effDpiY, newToken.FineTunePageCorners);
+                }
+
+                Rect2d contentRect = newToken.ContentRect;
+                if (newToken.ContentBoxMode == BoxDetectMode.Auto && (!newToken.Initialized || contentRect.IsEmpty))
+                {
+                    Rect2d? constrainPage = newToken.PageBoxMode != BoxDetectMode.Disabled && !pageRect.IsEmpty ? pageRect : null;
+                    contentRect = SelectContentFinder.FindContentBox(GetDeskewedTemp(), effDpiX, effDpiY, constrainPage);
+                }
+
+                selectContentOpts = new SelectContentOptions(
+                    newToken.PageBoxMode,
+                    pageRect,
+                    newToken.ContentBoxMode,
+                    contentRect,
+                    newToken.PageBoxOutputMode);
+            }
+
             DistortionModel? model = newToken.DewarpingMode == DewarpingMode.Off
                 ? null
                 : newToken.BuildDistortionModel();
 
             if (newToken.DewarpingMode != DewarpingMode.Off && (model == null || !model.IsValid()))
             {
-                BgraImage deskewedTemp = System.Math.Abs(deskewAngle) > 1e-4
-                    ? RasterDeskewer.Rotate(_sourceBgra, deskewAngle, bgColor)
-                    : _sourceBgra;
-                model = AutoDewarpTracer.BuildAutoModel(deskewedTemp, newToken.DewarpingMode, newToken.DepthPerception);
+                model = AutoDewarpTracer.BuildAutoModel(GetDeskewedTemp(), newToken.DewarpingMode, newToken.DepthPerception);
             }
 
             _cachedOutput = ScanTailorPipeline.Process(
@@ -148,7 +179,8 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
                 newToken.DepthPerception,
                 bgColor,
                 newToken.ClearOutsideDewarpBounds,
-                highQualityDeskew: true);
+                highQualityDeskew: true,
+                selectContent: selectContentOpts);
             _cachedSignature = sig;
         }
     }
@@ -225,23 +257,24 @@ public sealed class ScanTailorEffect : BitmapEffect<ScanTailorConfigToken>
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(Color.Transparent);
 
-        // White page card tilted slightly + ScanTailor blue alignment grid & aqua sphere
-        using (SolidBrush paper = new(Color.FromArgb(245, 248, 255)))
-        using (Pen border = new(Color.FromArgb(70, 90, 140), 1f))
+        // Dark macOS squircle badge
+        using (GraphicsPath sq = AppleTheme.CreateRoundRect(new RectangleF(0.5f, 0.5f, 15f, 15f), 3.8f))
+        using (SolidBrush bg = new(Color.FromArgb(30, 32, 38)))
         {
-            g.FillRectangle(paper, 2, 1, 12, 14);
-            g.DrawRectangle(border, 2, 1, 11, 13);
+            g.FillPath(bg, sq);
         }
 
-        using (Pen gridPen = new(Color.FromArgb(180, 0, 0, 209), 1f))
+        // Orange Page Box outline + Blue Content Box / Alignment crosshair
+        using (Pen orangeBox = new(Color.FromArgb(255, 159, 10), 1.3f))
         {
-            g.DrawLine(gridPen, 1, 8, 14, 8);
-            g.DrawLine(gridPen, 8, 1, 8, 14);
+            g.DrawRectangle(orangeBox, 2.5f, 2.2f, 11f, 11.6f);
         }
 
-        using (SolidBrush aqua = new(Color.FromArgb(0, 165, 255)))
+        using (SolidBrush contentFill = new(Color.FromArgb(80, 10, 132, 255)))
+        using (Pen blueBox = new(Color.FromArgb(10, 132, 255), 1.2f))
         {
-            g.FillEllipse(aqua, 11, 5, 5, 5);
+            g.FillRectangle(contentFill, 4.5f, 4.2f, 7f, 7.6f);
+            g.DrawRectangle(blueBox, 4.5f, 4.2f, 7f, 7.6f);
         }
 
         return bmp;

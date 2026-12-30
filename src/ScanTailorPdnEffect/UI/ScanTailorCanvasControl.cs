@@ -4,21 +4,21 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
+using System.Drawing.Text;
 using System.Windows.Forms;
 using ScanTailor.Core.Dewarping;
 using ScanTailor.Core.ImageProc;
 using ScanTailor.Core.Math;
+using ScanTailor.Core.SelectContent;
 
 namespace ScanTailorPdnEffect.UI;
 
 /// <summary>
-/// Interactive canvas faithfully replicating ScanTailor Advanced's:
-/// 1. deskew::ImageView (20px translucent blue grid, central crosshair, left/right +-45° rotation arcs,
-///    two draggable aqua-sphere handles, Ctrl+Wheel 0.1°, Ctrl+Shift+Wheel 0.05°, ',' / '.' +-0.10°)
-/// 2. output::DewarpingView (30x30 3D-projected blue cylindrical mesh grid, translucent white margin masks,
-///    interactive Top &amp; Bottom XSplines with red control points, cyan hover add-point, D / Right-Click delete,
-///    and smart endpoint rotate+scale / Ctrl-Shift axis lock)
+/// Interactive viewport replicating ScanTailor Advanced's 3 core interactive views with Apple Studio dark styling:
+/// 1. deskew::ImageView (20px translucent blue grid, central crosshair, +-45° rotation arcs &amp; aqua-sphere handles)
+/// 2. select_content::ImageView (Orange Page Box with live mm / A4 badge + Blue Content Box, corner/edge resize,
+///    Shift+drag box move, double-click local content edge snap, Right-Click / Del / Ins create or remove Content Box)
+/// 3. output::DewarpingView (30x30 3D-projected cylindrical mesh grid, interactive Top &amp; Bottom XSplines)
 /// </summary>
 [DesignerCategory("Code")]
 public sealed class ScanTailorCanvasControl : Control
@@ -32,27 +32,59 @@ public sealed class ScanTailorCanvasControl : Control
     private const float DeskewHandleHitRadiusPx = 16.0f;
     private const float SplinePointHitRadiusPx = 11.0f;
     private const float SplineCurveProximityPx = 12.0f;
+    private const float BoxCornerHitRadiusPx = 11.0f;
+    private const float BoxEdgeHitTolerancePx = 7.5f;
+
+    [Flags]
+    private enum BoxEdgeMask
+    {
+        None = 0,
+        Left = 1,
+        Right = 2,
+        Top = 4,
+        Bottom = 8,
+        MoveAll = 16
+    }
+
+    private enum BoxTarget
+    {
+        None = 0,
+        Content = 1,
+        Page = 2
+    }
 
     private Bitmap? _sourceBitmap;
     private Bitmap? _deskewedBitmap;
     private Bitmap? _previewResultBitmap;
+    private BgraImage? _deskewedBgraRef;
 
     private int _imageWidth = 1;
     private int _imageHeight = 1;
+    private double _dpiX = 300.0;
+    private double _dpiY = 300.0;
 
     // Viewport pan & zoom
     private float _zoom = 1.0f;
     private PointF _panOffset = PointF.Empty;
     private bool _autoFitPending = true;
 
-    // Mode & parameters
+    // Active tab & parameters
     private ActiveFilterTab _activeTab = ActiveFilterTab.Deskew;
     private bool _showFinalPreview;
+
+    // Stage 1: Deskew
     private double _deskewAngleDeg;
     private int _gridCellSize = 20;
+
+    // Stage 2: Select Content (Page Box & Content Box)
+    private BoxDetectMode _pageBoxMode = BoxDetectMode.Disabled;
+    private Rect2d _pageRect;
+    private BoxDetectMode _contentBoxMode = BoxDetectMode.Disabled;
+    private Rect2d _contentRect;
+
+    // Stage 3: Dewarping
     private DewarpingMode _dewarpingMode = DewarpingMode.Off;
     private double _depthPerception = CylindricalSurfaceDewarper.DefaultDepthPerception;
-
     private XSpline _topSpline = new();
     private XSpline _bottomSpline = new();
 
@@ -62,16 +94,28 @@ public sealed class ScanTailorCanvasControl : Control
         None,
         PanCanvas,
         DeskewHandle,
+        SelectBoxResizeOrMove,
         SplineControlPoint
     }
 
     private DragKind _dragKind = DragKind.None;
+    private Point _mouseDownPos;
     private Point _lastMousePos;
     private bool _spacePressed;
+    private bool _pannedDuringMouseDown;
 
-    // Deskew handle hover/drag (0 = left handle, 1 = right handle)
+    // Deskew hover/drag (0 = left handle, 1 = right handle)
     private int _hoveredDeskewHandle = -1;
     private int _draggingDeskewHandle = -1;
+
+    // Select Content hover/drag
+    private BoxTarget _hoveredBoxTarget = BoxTarget.None;
+    private BoxEdgeMask _hoveredBoxEdges = BoxEdgeMask.None;
+    private BoxTarget _draggingBoxTarget = BoxTarget.None;
+    private BoxEdgeMask _draggingBoxEdges = BoxEdgeMask.None;
+    private Rect2d _dragStartRect;
+    private Vec2d _dragStartMouseImg;
+    private readonly ContextMenuStrip _contentContextMenu;
 
     // Dewarp spline hover/drag (curveIdx: 0 = top, 1 = bottom)
     private int _hoveredCurveIdx = -1;
@@ -87,6 +131,14 @@ public sealed class ScanTailorCanvasControl : Control
 
     public event EventHandler<double>? DeskewAngleDragging;
     public event EventHandler<double>? DeskewAngleCommitted;
+
+    public event EventHandler<Rect2d>? PageRectDragging;
+    public event EventHandler<Rect2d>? PageRectCommitted;
+    public event EventHandler<Rect2d>? ContentRectDragging;
+    public event EventHandler<Rect2d>? ContentRectCommitted;
+    public event EventHandler<Vec2d>? CreateContentBoxRequested;
+    public event EventHandler? RemoveContentBoxRequested;
+
     public event EventHandler? DistortionModelDragging;
     public event EventHandler? DistortionModelCommitted;
     public event EventHandler<string>? StatusTipChanged;
@@ -101,8 +153,15 @@ public sealed class ScanTailorCanvasControl : Control
             ControlStyles.ResizeRedraw |
             ControlStyles.Selectable,
             true);
-        BackColor = Color.FromArgb(42, 44, 48);
+        BackColor = AppleTheme.CanvasBg;
         TabStop = true;
+
+        _contentContextMenu = new ContextMenuStrip
+        {
+            BackColor = AppleTheme.CardBg,
+            ForeColor = AppleTheme.TextPrimary,
+            ShowImageMargin = false
+        };
     }
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -168,6 +227,78 @@ public sealed class ScanTailorCanvasControl : Control
     }
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public BoxDetectMode PageBoxMode
+    {
+        get => _pageBoxMode;
+        set
+        {
+            if (_pageBoxMode != value)
+            {
+                _pageBoxMode = value;
+                Invalidate();
+            }
+        }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Rect2d PageRect
+    {
+        get => _pageRect;
+        set
+        {
+            _pageRect = value;
+            Invalidate();
+        }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public BoxDetectMode ContentBoxMode
+    {
+        get => _contentBoxMode;
+        set
+        {
+            if (_contentBoxMode != value)
+            {
+                _contentBoxMode = value;
+                Invalidate();
+            }
+        }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Rect2d ContentRect
+    {
+        get => _contentRect;
+        set
+        {
+            _contentRect = value;
+            Invalidate();
+        }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public double DpiX
+    {
+        get => _dpiX;
+        set
+        {
+            _dpiX = value > 10.0 ? value : 300.0;
+            Invalidate();
+        }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public double DpiY
+    {
+        get => _dpiY;
+        set
+        {
+            _dpiY = value > 10.0 ? value : 300.0;
+            Invalidate();
+        }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public DewarpingMode DewarpingMode
     {
         get => _dewarpingMode;
@@ -199,6 +330,8 @@ public sealed class ScanTailorCanvasControl : Control
         }
     }
 
+    public int ImageWidth => _imageWidth;
+    public int ImageHeight => _imageHeight;
     public float Zoom => _zoom;
     public Point LastMousePosition => _lastMousePos;
     public Vec2d LastMouseImageCoord => ScreenToImage(_lastMousePos);
@@ -232,6 +365,7 @@ public sealed class ScanTailorCanvasControl : Control
 
     public void SetDeskewedImage(BgraImage deskewed)
     {
+        _deskewedBgraRef = deskewed;
         _deskewedBitmap?.Dispose();
         _deskewedBitmap = BgraImageToBitmap(deskewed);
         Invalidate();
@@ -252,10 +386,19 @@ public sealed class ScanTailorCanvasControl : Control
             return;
         }
 
-        float margin = 44f;
+        // Include PageRect extent if PageBox is larger than image (e.g. A4 framing on smaller image)
+        double spanW = _imageWidth;
+        double spanH = _imageHeight;
+        if (_activeTab == ActiveFilterTab.SelectContent && _pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty)
+        {
+            spanW = System.Math.Max(spanW, _pageRect.Width);
+            spanH = System.Math.Max(spanH, _pageRect.Height);
+        }
+
+        float margin = 48f;
         float availW = System.Math.Max(32f, ClientSize.Width - margin * 2f);
         float availH = System.Math.Max(32f, ClientSize.Height - margin * 2f);
-        _zoom = System.Math.Clamp(System.Math.Min(availW / _imageWidth, availH / _imageHeight), 0.05f, 16.0f);
+        _zoom = System.Math.Clamp(System.Math.Min(availW / (float)spanW, availH / (float)spanH), 0.05f, 16.0f);
         _panOffset = PointF.Empty;
         _autoFitPending = false;
         ViewportChanged?.Invoke(this, EventArgs.Empty);
@@ -273,7 +416,6 @@ public sealed class ScanTailorCanvasControl : Control
         PointF center = new(ClientSize.Width * 0.5f, ClientSize.Height * 0.5f);
         PointF anchor = anchorScreenPt ?? center;
 
-        // Keep the point under anchor stationary during zoom
         float ratio = clamped / _zoom;
         _panOffset = new PointF(
             (anchor.X - center.X) * (1f - ratio) + _panOffset.X * ratio,
@@ -331,6 +473,7 @@ public sealed class ScanTailorCanvasControl : Control
             _sourceBitmap?.Dispose();
             _deskewedBitmap?.Dispose();
             _previewResultBitmap?.Dispose();
+            _contentContextMenu.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -347,7 +490,8 @@ public sealed class ScanTailorCanvasControl : Control
     protected override bool IsInputKey(Keys keyData)
     {
         Keys keyCode = keyData & Keys.KeyCode;
-        if (keyCode is Keys.Oemcomma or Keys.OemPeriod or Keys.D or Keys.Left or Keys.Right or Keys.Up or Keys.Down)
+        if (keyCode is Keys.Oemcomma or Keys.OemPeriod or Keys.D or Keys.Delete or Keys.Insert or Keys.N
+            or Keys.Left or Keys.Right or Keys.Up or Keys.Down)
         {
             return true;
         }
@@ -368,8 +512,13 @@ public sealed class ScanTailorCanvasControl : Control
             return;
         }
 
-        // ScanTailor Deskew shortcuts: ',' -> -0.10°, '.' -> +0.10°
-        if (_activeTab == ActiveFilterTab.Deskew && !_showFinalPreview)
+        if (_showFinalPreview)
+        {
+            return;
+        }
+
+        // Deskew shortcuts: ',' -> -0.10°, '.' -> +0.10°
+        if (_activeTab == ActiveFilterTab.Deskew)
         {
             if (e.KeyCode == Keys.Oemcomma)
             {
@@ -385,8 +534,25 @@ public sealed class ScanTailorCanvasControl : Control
             }
         }
 
-        // ScanTailor Dewarping shortcut: 'D' deletes interior control point under mouse
-        if (_activeTab == ActiveFilterTab.Dewarping && !_showFinalPreview && e.KeyCode == Keys.D)
+        // Select Content shortcuts: Delete removes Content Box, Insert / N creates Content Box
+        if (_activeTab == ActiveFilterTab.SelectContent)
+        {
+            if (e.KeyCode == Keys.Delete && _contentBoxMode != BoxDetectMode.Disabled && !_contentRect.IsEmpty)
+            {
+                RemoveContentBoxRequested?.Invoke(this, EventArgs.Empty);
+                e.Handled = true;
+                return;
+            }
+            if (e.KeyCode is Keys.Insert or Keys.N && (_contentBoxMode == BoxDetectMode.Disabled || _contentRect.IsEmpty))
+            {
+                CreateContentBoxRequested?.Invoke(this, ScreenToImage(_lastMousePos));
+                e.Handled = true;
+                return;
+            }
+        }
+
+        // Dewarping shortcut: 'D' deletes interior control point under mouse
+        if (_activeTab == ActiveFilterTab.Dewarping && e.KeyCode == Keys.D)
         {
             if (TryDeleteControlPointAt(_hoveredCurveIdx, _hoveredPointIdx))
             {
@@ -403,6 +569,10 @@ public sealed class ScanTailorCanvasControl : Control
             _spacePressed = false;
             UpdateHover(_lastMousePos);
         }
+        else if (e.KeyCode == Keys.ShiftKey && _activeTab == ActiveFilterTab.SelectContent && _dragKind == DragKind.None)
+        {
+            UpdateHover(_lastMousePos);
+        }
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
@@ -410,7 +580,6 @@ public sealed class ScanTailorCanvasControl : Control
         base.OnMouseWheel(e);
 
         Keys mods = ModifierKeys;
-        // ScanTailor Deskew wheel rotation: Ctrl+Wheel = 0.10°, Ctrl+Shift+Wheel = 0.05°
         if (_activeTab == ActiveFilterTab.Deskew && !_showFinalPreview && (mods & Keys.Control) != 0)
         {
             double step = (mods & Keys.Shift) != 0 ? 0.05 : 0.10;
@@ -427,7 +596,9 @@ public sealed class ScanTailorCanvasControl : Control
     {
         base.OnMouseDown(e);
         Focus();
+        _mouseDownPos = e.Location;
         _lastMousePos = e.Location;
+        _pannedDuringMouseDown = false;
 
         // Middle mouse or Space+Left always pans viewport
         if (e.Button == MouseButtons.Middle || (_spacePressed && e.Button == MouseButtons.Left))
@@ -445,6 +616,21 @@ public sealed class ScanTailorCanvasControl : Control
                 _dragKind = DragKind.DeskewHandle;
                 _draggingDeskewHandle = handleIdx;
                 Cursor = Cursors.Hand;
+                return;
+            }
+        }
+
+        if (!_showFinalPreview && _activeTab == ActiveFilterTab.SelectContent && e.Button == MouseButtons.Left)
+        {
+            HitTestSelectContentBoxes(e.Location, ModifierKeys, out BoxTarget target, out BoxEdgeMask edges);
+            if (target != BoxTarget.None && edges != BoxEdgeMask.None)
+            {
+                _dragKind = DragKind.SelectBoxResizeOrMove;
+                _draggingBoxTarget = target;
+                _draggingBoxEdges = edges;
+                _dragStartRect = target == BoxTarget.Content ? _contentRect : _pageRect;
+                _dragStartMouseImg = ScreenToImage(e.Location);
+                Cursor = GetCursorForBoxEdges(edges);
                 return;
             }
         }
@@ -490,7 +676,6 @@ public sealed class ScanTailorCanvasControl : Control
             }
         }
 
-        // Default left/right drag on background pans canvas (just like ScanTailor's DragHandler)
         if (e.Button is MouseButtons.Left or MouseButtons.Right)
         {
             _dragKind = DragKind.PanCanvas;
@@ -507,15 +692,23 @@ public sealed class ScanTailorCanvasControl : Control
         switch (_dragKind)
         {
             case DragKind.PanCanvas:
-                _panOffset = new PointF(
-                    _panOffset.X + (e.X - prevPos.X),
-                    _panOffset.Y + (e.Y - prevPos.Y));
+                int dx = e.X - prevPos.X;
+                int dy = e.Y - prevPos.Y;
+                if (System.Math.Abs(e.X - _mouseDownPos.X) > 3 || System.Math.Abs(e.Y - _mouseDownPos.Y) > 3)
+                {
+                    _pannedDuringMouseDown = true;
+                }
+                _panOffset = new PointF(_panOffset.X + dx, _panOffset.Y + dy);
                 ViewportChanged?.Invoke(this, EventArgs.Empty);
                 Invalidate();
                 return;
 
             case DragKind.DeskewHandle:
                 HandleDeskewMoveRequest(_draggingDeskewHandle, e.Location);
+                return;
+
+            case DragKind.SelectBoxResizeOrMove:
+                HandleSelectBoxDrag(e.Location);
                 return;
 
             case DragKind.SplineControlPoint:
@@ -537,6 +730,22 @@ public sealed class ScanTailorCanvasControl : Control
             _draggingDeskewHandle = -1;
             DeskewAngleCommitted?.Invoke(this, _deskewAngleDeg);
         }
+        else if (_dragKind == DragKind.SelectBoxResizeOrMove)
+        {
+            BoxTarget target = _draggingBoxTarget;
+            _dragKind = DragKind.None;
+            _draggingBoxTarget = BoxTarget.None;
+            _draggingBoxEdges = BoxEdgeMask.None;
+
+            if (target == BoxTarget.Page)
+            {
+                PageRectCommitted?.Invoke(this, _pageRect);
+            }
+            else if (target == BoxTarget.Content)
+            {
+                ContentRectCommitted?.Invoke(this, _contentRect);
+            }
+        }
         else if (_dragKind == DragKind.SplineControlPoint)
         {
             _dragKind = DragKind.None;
@@ -547,6 +756,15 @@ public sealed class ScanTailorCanvasControl : Control
         else if (_dragKind == DragKind.PanCanvas)
         {
             _dragKind = DragKind.None;
+
+            // Right-click without panning in Select Content tab opens ScanTailor's Create / Remove Content Box menu
+            if (e.Button == MouseButtons.Right &&
+                !_pannedDuringMouseDown &&
+                !_showFinalPreview &&
+                _activeTab == ActiveFilterTab.SelectContent)
+            {
+                ShowSelectContentContextMenu(e.Location);
+            }
         }
 
         UpdateHover(e.Location);
@@ -558,6 +776,118 @@ public sealed class ScanTailorCanvasControl : Control
         if (e.Button == MouseButtons.Middle)
         {
             FitToViewport();
+            return;
+        }
+
+        // ScanTailor select_content::ImageView::mouseDoubleClickEvent:
+        // Double-clicking near or outside Content Box snaps/adjusts nearest edge to local foreground content!
+        if (e.Button == MouseButtons.Left &&
+            !_showFinalPreview &&
+            _activeTab == ActiveFilterTab.SelectContent &&
+            _contentBoxMode != BoxDetectMode.Disabled &&
+            !_contentRect.IsEmpty &&
+            _deskewedBgraRef != null)
+        {
+            TrySnapContentEdgeAtClick(e.Location, ModifierKeys);
+        }
+    }
+
+    private void ShowSelectContentContextMenu(Point clickScreenPos)
+    {
+        _contentContextMenu.Items.Clear();
+        Vec2d clickImgPos = ScreenToImage(clickScreenPos);
+
+        if (_contentBoxMode != BoxDetectMode.Disabled && !_contentRect.IsEmpty)
+        {
+            ToolStripMenuItem removeItem = new("移除內容框 (Remove Content Box)   [Del]")
+            {
+                ForeColor = Color.FromArgb(255, 110, 105)
+            };
+            removeItem.Click += (_, _) => RemoveContentBoxRequested?.Invoke(this, EventArgs.Empty);
+            _contentContextMenu.Items.Add(removeItem);
+        }
+        else
+        {
+            ToolStripMenuItem createItem = new("在此處建立內容框 (Create Content Box)   [Ins]")
+            {
+                ForeColor = Color.FromArgb(135, 205, 255)
+            };
+            createItem.Click += (_, _) => CreateContentBoxRequested?.Invoke(this, clickImgPos);
+            _contentContextMenu.Items.Add(createItem);
+        }
+
+        _contentContextMenu.Show(this, clickScreenPos);
+    }
+
+    private void TrySnapContentEdgeAtClick(Point screenPos, Keys mods)
+    {
+        if (_deskewedBgraRef == null || _contentRect.IsEmpty)
+        {
+            return;
+        }
+
+        Vec2d pos = ScreenToImage(screenPos);
+        double radiusImg = System.Math.Max(18.0, 28.0 / _zoom);
+        Rect2d searchRect = new(pos.X - radiusImg, pos.Y - radiusImg, radiusImg * 2.0, radiusImg * 2.0);
+        if (_pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty)
+        {
+            searchRect = SelectContentFinder.IntersectRects(searchRect, _pageRect);
+        }
+
+        Rect2d found = SelectContentFinder.FindLocalContentInArea(_deskewedBgraRef, searchRect);
+        bool hasContent = !found.IsEmpty;
+
+        bool ctrl = (mods & Keys.Control) != 0;
+        bool shift = (mods & Keys.Shift) != 0;
+        bool onlyHorizEdge = shift && !ctrl;
+        bool onlyVertEdge = ctrl && !shift;
+
+        double left = _contentRect.Left;
+        double top = _contentRect.Top;
+        double right = _contentRect.Right;
+        double bottom = _contentRect.Bottom;
+
+        double dLeft = onlyHorizEdge ? double.MaxValue : System.Math.Abs(pos.X - left);
+        double dRight = onlyHorizEdge ? double.MaxValue : System.Math.Abs(pos.X - right);
+        double dTop = onlyVertEdge ? double.MaxValue : System.Math.Abs(pos.Y - top);
+        double dBottom = onlyVertEdge ? double.MaxValue : System.Math.Abs(pos.Y - bottom);
+
+        double minDist = System.Math.Min(System.Math.Min(dLeft, dRight), System.Math.Min(dTop, dBottom));
+        if (minDist == double.MaxValue)
+        {
+            return;
+        }
+
+        if (minDist == dLeft)
+        {
+            left = hasContent ? found.Left : pos.X;
+        }
+        else if (minDist == dRight)
+        {
+            right = hasContent ? found.Right : pos.X;
+        }
+        else if (minDist == dTop)
+        {
+            top = hasContent ? found.Top : pos.Y;
+        }
+        else
+        {
+            bottom = hasContent ? found.Bottom : pos.Y;
+        }
+
+        if (right - left >= 10.0 && bottom - top >= 10.0)
+        {
+            Rect2d updated = new(left, top, right - left, bottom - top);
+            if (_pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty)
+            {
+                updated = SelectContentFinder.IntersectRects(updated, _pageRect);
+            }
+            if (!updated.IsEmpty)
+            {
+                _contentRect = updated;
+                ContentRectCommitted?.Invoke(this, _contentRect);
+                Invalidate();
+            }
         }
     }
 
@@ -578,21 +908,26 @@ public sealed class ScanTailorCanvasControl : Control
         // 1. Draw the page bitmap in viewport coordinates
         DrawPageBitmap(g, activeBmp, rotateLiveForDeskew: !_showFinalPreview && _activeTab == ActiveFilterTab.Deskew);
 
-        // 2. Draw overlays
+        // 2. Draw interactive stage overlay
         if (_showFinalPreview)
         {
-            // Light subtle horizontal reference lines so user can verify straightness of text lines
             DrawSubtlePreviewGrid(g);
             return;
         }
 
-        if (_activeTab == ActiveFilterTab.Deskew)
+        switch (_activeTab)
         {
-            DrawScanTailorDeskewOverlay(g);
-        }
-        else
-        {
-            DrawScanTailorDewarpOverlay(g);
+            case ActiveFilterTab.Deskew:
+                DrawScanTailorDeskewOverlay(g);
+                break;
+
+            case ActiveFilterTab.SelectContent:
+                DrawSelectContentOverlay(g);
+                break;
+
+            case ActiveFilterTab.Dewarping:
+                DrawScanTailorDewarpOverlay(g);
+                break;
         }
     }
 
@@ -613,13 +948,13 @@ public sealed class ScanTailorCanvasControl : Control
             }
             g.TranslateTransform(-_imageWidth * 0.5f, -_imageHeight * 0.5f);
 
-            // Subtle drop shadow under scanned page
-            using (SolidBrush shadow = new(Color.FromArgb(90, 0, 0, 0)))
+            // Soft Apple studio drop shadow under scanned page
+            using (SolidBrush shadow = new(Color.FromArgb(135, 0, 0, 0)))
             {
-                g.FillRectangle(shadow, 4f / _zoom, 4f / _zoom, _imageWidth, _imageHeight);
+                g.FillRectangle(shadow, 5f / _zoom, 6f / _zoom, _imageWidth, _imageHeight);
             }
 
-            // Checkerboard backdrop for transparent corners
+            // Checkerboard backdrop for transparent areas
             using (HatchBrush checker = new(HatchStyle.LargeCheckerBoard, Color.FromArgb(205, 205, 205), Color.FromArgb(238, 238, 238)))
             {
                 g.FillRectangle(checker, 0, 0, _imageWidth, _imageHeight);
@@ -634,11 +969,422 @@ public sealed class ScanTailorCanvasControl : Control
     }
 
     /// <summary>
-    /// Exact reproduction of ScanTailor Advanced's deskew::ImageView::onPaint:
-    /// - 20px semi-transparent blue grid: rgba(0, 0, 0xd1, 90)
-    /// - Solid blue central crosshair: rgb(0, 0, 0xd1)
-    /// - Left &amp; right rotation arcs (  ) spanning +-45°
-    /// - Two glossy aqua-sphere handles on the arcs
+    /// Renders ScanTailor's Select Content interactive boxes (Page Box in Apple System Orange + Content Box in Apple System Blue)
+    /// with macOS Preview-style outside vignette dimming and live physical mm / A4 floating dimension badges.
+    /// </summary>
+    private void DrawSelectContentOverlay(Graphics g)
+    {
+        bool hasPage = _pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty;
+        bool hasContent = _contentBoxMode != BoxDetectMode.Disabled && !_contentRect.IsEmpty;
+
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+        RectangleF imgScreen = RectImageToScreen(new Rect2d(0, 0, _imageWidth, _imageHeight));
+
+        // 1. Subtle dark vignette outside active keep-area so cleaned scanner borders are immediately clear
+        if (hasPage || hasContent)
+        {
+            Rect2d keep = new(0, 0, _imageWidth, _imageHeight);
+            if (hasPage) keep = SelectContentFinder.IntersectRects(keep, _pageRect);
+            if (hasContent) keep = SelectContentFinder.IntersectRects(keep, _contentRect);
+
+            using Region dimRegion = new(imgScreen);
+            if (!keep.IsEmpty)
+            {
+                dimRegion.Exclude(RectImageToScreen(keep));
+            }
+            using SolidBrush dimBrush = new(Color.FromArgb(120, 10, 10, 14));
+            g.FillRegion(dimBrush, dimRegion);
+        }
+        else if (_contentBoxMode == BoxDetectMode.Manual && _contentRect.IsEmpty)
+        {
+            // Content Box explicitly deleted in Manual mode
+            using SolidBrush dimBrush = new(Color.FromArgb(135, 10, 10, 14));
+            g.FillRectangle(dimBrush, imgScreen);
+        }
+
+        // 2. Draw Page Box (Orange #FF9F0A)
+        if (hasPage)
+        {
+            RectangleF pageScr = RectImageToScreen(_pageRect);
+
+            // If Page Box extends outside scanned image (e.g. A4 210x297mm framing around smaller scan), draw subtle paper frame preview
+            using (Pen outerDash = new(Color.FromArgb(90, 255, 159, 10), 1f) { DashStyle = DashStyle.Dash })
+            {
+                DrawRuleOfThirdsTicks(g, pageScr, outerDash);
+            }
+
+            using (Pen pagePen = new(AppleTheme.AccentOrange, 2.0f))
+            {
+                g.DrawRectangle(pagePen, pageScr.X, pageScr.Y, pageScr.Width, pageScr.Height);
+            }
+
+            bool pageHovered = _hoveredBoxTarget == BoxTarget.Page || _draggingBoxTarget == BoxTarget.Page;
+            BoxEdgeMask activeEdges = _draggingBoxTarget == BoxTarget.Page
+                ? _draggingBoxEdges
+                : (_hoveredBoxTarget == BoxTarget.Page ? _hoveredBoxEdges : BoxEdgeMask.None);
+            DrawAppleBoxHandles(g, pageScr, AppleTheme.AccentOrange, pageHovered, activeEdges);
+
+            var (wMm, hMm) = PhysSizeCalc.PixelsToMm(_pageRect.Width, _pageRect.Height, _dpiX, _dpiY);
+            bool isA4Portrait = System.Math.Abs(wMm - 210.0) <= 0.6 && System.Math.Abs(hMm - 297.0) <= 0.6;
+            bool isA4Landscape = System.Math.Abs(wMm - 297.0) <= 0.6 && System.Math.Abs(hMm - 210.0) <= 0.6;
+            string a4Tag = isA4Portrait ? " · A4" : (isA4Landscape ? " · A4 橫向" : "");
+            string modeTag = _pageBoxMode == BoxDetectMode.Auto ? "Auto" : "Manual";
+            string badge = $"Page ({modeTag}) · {wMm:F1} × {hMm:F1} mm{a4Tag}";
+
+            PointF badgePos = new(pageScr.Left, System.Math.Max(6f, pageScr.Top - 26f));
+            DrawFloatingPillBadge(g, badge, badgePos, AppleTheme.AccentOrange, alignRight: false);
+        }
+
+        // 3. Draw Content Box (Apple System Blue #0A84FF, matching ScanTailor's blue content rect)
+        if (hasContent)
+        {
+            RectangleF contentScr = RectImageToScreen(_contentRect);
+
+            using (SolidBrush contentFill = new(Color.FromArgb(26, 10, 132, 255)))
+            using (Pen contentPen = new(AppleTheme.AccentBlue, 1.85f))
+            {
+                g.FillRectangle(contentFill, contentScr);
+                g.DrawRectangle(contentPen, contentScr.X, contentScr.Y, contentScr.Width, contentScr.Height);
+            }
+
+            bool contentHovered = _hoveredBoxTarget == BoxTarget.Content || _draggingBoxTarget == BoxTarget.Content;
+            BoxEdgeMask activeEdges = _draggingBoxTarget == BoxTarget.Content
+                ? _draggingBoxEdges
+                : (_hoveredBoxTarget == BoxTarget.Content ? _hoveredBoxEdges : BoxEdgeMask.None);
+            DrawAppleBoxHandles(g, contentScr, AppleTheme.AccentBlue, contentHovered, activeEdges);
+
+            var (cwMm, chMm) = PhysSizeCalc.PixelsToMm(_contentRect.Width, _contentRect.Height, _dpiX, _dpiY);
+            string modeTag = _contentBoxMode == BoxDetectMode.Auto ? "Auto" : "Manual";
+            string badge = $"Content ({modeTag}) · {cwMm:F1} × {chMm:F1} mm";
+
+            PointF badgePos = new(contentScr.Right, System.Math.Min(ClientSize.Height - 26f, contentScr.Bottom + 6f));
+            DrawFloatingPillBadge(g, badge, badgePos, AppleTheme.AccentBlue, alignRight: true);
+        }
+
+        // If neither box is enabled yet, display a clean subtle Apple hint pill at top-center of viewport
+        if (!hasPage && !hasContent)
+        {
+            string hint = _contentBoxMode == BoxDetectMode.Manual && _contentRect.IsEmpty
+                ? "內容框已移除（右鍵或按 Ins 可重新建立內容框）"
+                : "請在右側啟用 Page Box（支援 A4 210×297 mm）或 Content Box（自動裁切黑邊與裝訂陰影）";
+            using Font f = new("Segoe UI", 8.75F, FontStyle.Regular);
+            SizeF sz = g.MeasureString(hint, f);
+            PointF pos = new((ClientSize.Width - sz.Width - 20f) * 0.5f, 12f);
+            DrawFloatingPillBadge(g, hint, pos, Color.FromArgb(150, 150, 160), alignRight: false);
+        }
+    }
+
+    private static void DrawRuleOfThirdsTicks(Graphics g, RectangleF r, Pen pen)
+    {
+        if (r.Width < 40f || r.Height < 40f) return;
+        float cx = r.Left + r.Width * 0.5f;
+        float cy = r.Top + r.Height * 0.5f;
+        g.DrawLine(pen, cx - 8f, cy, cx + 8f, cy);
+        g.DrawLine(pen, cx, cy - 8f, cx, cy + 8f);
+    }
+
+    private static void DrawAppleBoxHandles(Graphics g, RectangleF r, Color accent, bool boxActive, BoxEdgeMask activeEdges)
+    {
+        // 4 corners
+        DrawSingleBoxHandle(g, r.Left, r.Top, accent, activeEdges == (BoxEdgeMask.Left | BoxEdgeMask.Top));
+        DrawSingleBoxHandle(g, r.Right, r.Top, accent, activeEdges == (BoxEdgeMask.Right | BoxEdgeMask.Top));
+        DrawSingleBoxHandle(g, r.Right, r.Bottom, accent, activeEdges == (BoxEdgeMask.Right | BoxEdgeMask.Bottom));
+        DrawSingleBoxHandle(g, r.Left, r.Bottom, accent, activeEdges == (BoxEdgeMask.Left | BoxEdgeMask.Bottom));
+
+        // 4 mid-edge handles if box is wide/tall enough
+        if (r.Width >= 36f)
+        {
+            float mx = r.Left + r.Width * 0.5f;
+            DrawSingleBoxHandle(g, mx, r.Top, accent, activeEdges == BoxEdgeMask.Top, isMidEdge: true, horizontalEdge: true);
+            DrawSingleBoxHandle(g, mx, r.Bottom, accent, activeEdges == BoxEdgeMask.Bottom, isMidEdge: true, horizontalEdge: true);
+        }
+        if (r.Height >= 36f)
+        {
+            float my = r.Top + r.Height * 0.5f;
+            DrawSingleBoxHandle(g, r.Left, my, accent, activeEdges == BoxEdgeMask.Left, isMidEdge: true, horizontalEdge: false);
+            DrawSingleBoxHandle(g, r.Right, my, accent, activeEdges == BoxEdgeMask.Right, isMidEdge: true, horizontalEdge: false);
+        }
+
+        if (boxActive && activeEdges == BoxEdgeMask.MoveAll)
+        {
+            float cx = r.Left + r.Width * 0.5f;
+            float cy = r.Top + r.Height * 0.5f;
+            DrawSingleBoxHandle(g, cx, cy, accent, isHighlighted: true);
+        }
+    }
+
+    private static void DrawSingleBoxHandle(
+        Graphics g,
+        float x,
+        float y,
+        Color accent,
+        bool isHighlighted,
+        bool isMidEdge = false,
+        bool horizontalEdge = false)
+    {
+        float hw = isMidEdge ? (horizontalEdge ? 7.5f : 3.5f) : 4.8f;
+        float hh = isMidEdge ? (horizontalEdge ? 3.5f : 7.5f) : 4.8f;
+        if (isHighlighted)
+        {
+            hw += 1.6f;
+            hh += 1.6f;
+        }
+
+        RectangleF rect = new(x - hw, y - hh, hw * 2f, hh * 2f);
+        using (SolidBrush shadow = new(Color.FromArgb(110, 0, 0, 0)))
+        {
+            RectangleF sRect = new(rect.X + 0.6f, rect.Y + 1.2f, rect.Width, rect.Height);
+            using GraphicsPath sp = AppleTheme.CreateRoundRect(sRect, System.Math.Min(hw, hh));
+            g.FillPath(shadow, sp);
+        }
+
+        using (GraphicsPath p = AppleTheme.CreateRoundRect(rect, System.Math.Min(hw, hh)))
+        using (SolidBrush fill = new(isHighlighted ? accent : Color.White))
+        using (Pen rim = new(isHighlighted ? Color.White : accent, 1.6f))
+        {
+            g.FillPath(fill, p);
+            g.DrawPath(rim, p);
+        }
+    }
+
+    private static void DrawFloatingPillBadge(Graphics g, string text, PointF anchor, Color accent, bool alignRight)
+    {
+        using Font font = new("Segoe UI", 8.25F, FontStyle.Bold);
+        SizeF sz = g.MeasureString(text, font);
+        float w = sz.Width + 16f;
+        float h = 21f;
+        float x = alignRight ? (anchor.X - w) : anchor.X;
+        RectangleF pill = new(x, anchor.Y, w, h);
+
+        using (GraphicsPath path = AppleTheme.CreateRoundRect(pill, 10.5f))
+        using (SolidBrush bg = new(Color.FromArgb(220, 24, 24, 28)))
+        using (Pen border = new(Color.FromArgb(185, accent.R, accent.G, accent.B), 1.1f))
+        {
+            g.FillPath(bg, path);
+            g.DrawPath(border, path);
+        }
+
+        // Accent dot on left
+        using (SolidBrush dot = new(accent))
+        {
+            g.FillEllipse(dot, pill.X + 6.5f, pill.Y + (h - 6f) * 0.5f, 6f, 6f);
+        }
+
+        RectangleF textRect = new(pill.X + 15f, pill.Y, pill.Width - 18f, pill.Height);
+        using SolidBrush textBrush = new(AppleTheme.TextPrimary);
+        using StringFormat sf = new()
+        {
+            Alignment = StringAlignment.Near,
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap
+        };
+        g.DrawString(text, font, textBrush, textRect, sf);
+    }
+
+    private void HitTestSelectContentBoxes(Point mousePos, Keys mods, out BoxTarget target, out BoxEdgeMask edges)
+    {
+        target = BoxTarget.None;
+        edges = BoxEdgeMask.None;
+
+        bool hasContent = _contentBoxMode != BoxDetectMode.Disabled && !_contentRect.IsEmpty;
+        bool hasPage = _pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty;
+
+        RectangleF contentScr = hasContent ? RectImageToScreen(_contentRect) : RectangleF.Empty;
+        RectangleF pageScr = hasPage ? RectImageToScreen(_pageRect) : RectangleF.Empty;
+
+        // 1. Shift + drag inside box translates entire box
+        if ((mods & Keys.Shift) != 0)
+        {
+            if (hasContent && contentScr.Contains(mousePos))
+            {
+                target = BoxTarget.Content;
+                edges = BoxEdgeMask.MoveAll;
+                return;
+            }
+            if (hasPage && pageScr.Contains(mousePos))
+            {
+                target = BoxTarget.Page;
+                edges = BoxEdgeMask.MoveAll;
+                return;
+            }
+        }
+
+        // 2. Priority matching ScanTailor ImageView: Content corners -> Content edges -> Page corners -> Page edges
+        if (hasContent)
+        {
+            BoxEdgeMask cCorners = HitTestBoxCorners(contentScr, mousePos);
+            if (cCorners != BoxEdgeMask.None)
+            {
+                target = BoxTarget.Content;
+                edges = cCorners;
+                return;
+            }
+        }
+
+        if (hasPage)
+        {
+            BoxEdgeMask pCorners = HitTestBoxCorners(pageScr, mousePos);
+            if (pCorners != BoxEdgeMask.None)
+            {
+                target = BoxTarget.Page;
+                edges = pCorners;
+                return;
+            }
+        }
+
+        if (hasContent)
+        {
+            BoxEdgeMask cEdges = HitTestBoxEdges(contentScr, mousePos);
+            if (cEdges != BoxEdgeMask.None)
+            {
+                target = BoxTarget.Content;
+                edges = cEdges;
+                return;
+            }
+        }
+
+        if (hasPage)
+        {
+            BoxEdgeMask pEdges = HitTestBoxEdges(pageScr, mousePos);
+            if (pEdges != BoxEdgeMask.None)
+            {
+                target = BoxTarget.Page;
+                edges = pEdges;
+            }
+        }
+    }
+
+    private static BoxEdgeMask HitTestBoxCorners(RectangleF r, Point pt)
+    {
+        float tol = BoxCornerHitRadiusPx;
+        bool nearL = System.Math.Abs(pt.X - r.Left) <= tol;
+        bool nearR = System.Math.Abs(pt.X - r.Right) <= tol;
+        bool nearT = System.Math.Abs(pt.Y - r.Top) <= tol;
+        bool nearB = System.Math.Abs(pt.Y - r.Bottom) <= tol;
+
+        if (nearL && nearT) return BoxEdgeMask.Left | BoxEdgeMask.Top;
+        if (nearR && nearT) return BoxEdgeMask.Right | BoxEdgeMask.Top;
+        if (nearR && nearB) return BoxEdgeMask.Right | BoxEdgeMask.Bottom;
+        if (nearL && nearB) return BoxEdgeMask.Left | BoxEdgeMask.Bottom;
+        return BoxEdgeMask.None;
+    }
+
+    private static BoxEdgeMask HitTestBoxEdges(RectangleF r, Point pt)
+    {
+        float tol = BoxEdgeHitTolerancePx;
+        bool inY = pt.Y >= r.Top - tol && pt.Y <= r.Bottom + tol;
+        bool inX = pt.X >= r.Left - tol && pt.X <= r.Right + tol;
+
+        if (inY && System.Math.Abs(pt.X - r.Left) <= tol) return BoxEdgeMask.Left;
+        if (inY && System.Math.Abs(pt.X - r.Right) <= tol) return BoxEdgeMask.Right;
+        if (inX && System.Math.Abs(pt.Y - r.Top) <= tol) return BoxEdgeMask.Top;
+        if (inX && System.Math.Abs(pt.Y - r.Bottom) <= tol) return BoxEdgeMask.Bottom;
+        return BoxEdgeMask.None;
+    }
+
+    private static Cursor GetCursorForBoxEdges(BoxEdgeMask edges)
+    {
+        return edges switch
+        {
+            BoxEdgeMask.MoveAll => Cursors.SizeAll,
+            BoxEdgeMask.Left or BoxEdgeMask.Right => Cursors.SizeWE,
+            BoxEdgeMask.Top or BoxEdgeMask.Bottom => Cursors.SizeNS,
+            BoxEdgeMask.Left | BoxEdgeMask.Top => Cursors.SizeNWSE,
+            BoxEdgeMask.Right | BoxEdgeMask.Bottom => Cursors.SizeNWSE,
+            BoxEdgeMask.Right | BoxEdgeMask.Top => Cursors.SizeNESW,
+            BoxEdgeMask.Left | BoxEdgeMask.Bottom => Cursors.SizeNESW,
+            _ => Cursors.Default
+        };
+    }
+
+    private void HandleSelectBoxDrag(Point mouseScreenPos)
+    {
+        Vec2d curImg = ScreenToImage(mouseScreenPos);
+        Vec2d delta = curImg - _dragStartMouseImg;
+        const double minBoxPx = 12.0;
+
+        double left = _dragStartRect.Left;
+        double top = _dragStartRect.Top;
+        double right = _dragStartRect.Right;
+        double bottom = _dragStartRect.Bottom;
+
+        if (_draggingBoxEdges == BoxEdgeMask.MoveAll)
+        {
+            double w = _dragStartRect.Width;
+            double h = _dragStartRect.Height;
+            left += delta.X;
+            top += delta.Y;
+
+            if (_draggingBoxTarget == BoxTarget.Content && _pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty)
+            {
+                left = System.Math.Clamp(left, _pageRect.Left, System.Math.Max(_pageRect.Left, _pageRect.Right - w));
+                top = System.Math.Clamp(top, _pageRect.Top, System.Math.Max(_pageRect.Top, _pageRect.Bottom - h));
+            }
+            else if (_draggingBoxTarget == BoxTarget.Content)
+            {
+                left = System.Math.Clamp(left, 0.0, System.Math.Max(0.0, _imageWidth - w));
+                top = System.Math.Clamp(top, 0.0, System.Math.Max(0.0, _imageHeight - h));
+            }
+
+            right = left + w;
+            bottom = top + h;
+        }
+        else
+        {
+            if ((_draggingBoxEdges & BoxEdgeMask.Left) != 0)
+            {
+                left = System.Math.Min(right - minBoxPx, left + delta.X);
+            }
+            if ((_draggingBoxEdges & BoxEdgeMask.Right) != 0)
+            {
+                right = System.Math.Max(left + minBoxPx, right + delta.X);
+            }
+            if ((_draggingBoxEdges & BoxEdgeMask.Top) != 0)
+            {
+                top = System.Math.Min(bottom - minBoxPx, top + delta.Y);
+            }
+            if ((_draggingBoxEdges & BoxEdgeMask.Bottom) != 0)
+            {
+                bottom = System.Math.Max(top + minBoxPx, bottom + delta.Y);
+            }
+
+            // Constrain Content Box within Page Box (or image bounds)
+            if (_draggingBoxTarget == BoxTarget.Content)
+            {
+                Rect2d bound = (_pageBoxMode != BoxDetectMode.Disabled && !_pageRect.IsEmpty)
+                    ? _pageRect
+                    : new Rect2d(0, 0, _imageWidth, _imageHeight);
+                left = System.Math.Clamp(left, bound.Left, bound.Right - minBoxPx);
+                right = System.Math.Clamp(right, left + minBoxPx, bound.Right);
+                top = System.Math.Clamp(top, bound.Top, bound.Bottom - minBoxPx);
+                bottom = System.Math.Clamp(bottom, top + minBoxPx, bound.Bottom);
+            }
+        }
+
+        Rect2d updated = new(left, top, right - left, bottom - top);
+        if (_draggingBoxTarget == BoxTarget.Page)
+        {
+            _pageRect = updated;
+            // Clamp ContentRect inside updated PageRect if active
+            if (_contentBoxMode != BoxDetectMode.Disabled && !_contentRect.IsEmpty)
+            {
+                _contentRect = SelectContentFinder.IntersectRects(_contentRect, _pageRect);
+            }
+            PageRectDragging?.Invoke(this, _pageRect);
+        }
+        else if (_draggingBoxTarget == BoxTarget.Content)
+        {
+            _contentRect = updated;
+            ContentRectDragging?.Invoke(this, _contentRect);
+        }
+
+        Invalidate();
+    }
+
+    /// <summary>
+    /// Exact reproduction of ScanTailor Advanced's deskew::ImageView::onPaint.
     /// </summary>
     private void DrawScanTailorDeskewOverlay(Graphics g)
     {
@@ -649,7 +1395,7 @@ public sealed class ScanTailorCanvasControl : Control
         PointF center = GetImageRotationOrigin();
 
         g.SmoothingMode = SmoothingMode.None;
-        using (Pen gridPen = new(Color.FromArgb(90, 0, 0, 0xD1), 1f))
+        using (Pen gridPen = new(Color.FromArgb(95, 10, 110, 245), 1f))
         {
             for (float y = center.Y - _gridCellSize; y > 0f; y -= _gridCellSize)
             {
@@ -669,8 +1415,8 @@ public sealed class ScanTailorCanvasControl : Control
             }
         }
 
-        // Bold central crosshair
-        using (Pen crossPen = new(Color.FromArgb(255, 0, 0, 0xD1), 1f))
+        // Central crosshair
+        using (Pen crossPen = new(Color.FromArgb(240, 10, 132, 255), 1.2f))
         {
             g.DrawLine(crossPen, 0.5f, center.Y, w - 0.5f, center.Y);
             g.DrawLine(crossPen, center.X, 0.5f, center.X, h - 0.5f);
@@ -681,10 +1427,8 @@ public sealed class ScanTailorCanvasControl : Control
         if (arcSquare.Width > 24f && arcSquare.Height > 24f)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (Pen arcPen = new(Color.FromArgb(255, 0, 0, 0xD1), 1.6f))
+            using (Pen arcPen = new(Color.FromArgb(235, 10, 132, 255), 1.7f))
             {
-                // In GDI+, DrawArc angles are clockwise from +X (right):
-                // Right arc: -45° to +45°; Left arc: 135° to 225°
                 g.DrawArc(arcPen, arcSquare, (float)(-MaxRotationDeg), (float)(2.0 * MaxRotationDeg));
                 g.DrawArc(arcPen, arcSquare, (float)(180.0 - MaxRotationDeg), (float)(2.0 * MaxRotationDeg));
             }
@@ -702,46 +1446,40 @@ public sealed class ScanTailorCanvasControl : Control
 
         if (isHovered)
         {
-            using Pen glowPen = new(Color.FromArgb(140, 0, 210, 255), 3f);
+            using Pen glowPen = new(Color.FromArgb(150, 64, 180, 255), 3f);
             g.DrawEllipse(glowPen, bounds.X - 2f, bounds.Y - 2f, bounds.Width + 4f, bounds.Height + 4f);
         }
 
-        // Drop shadow
-        using (SolidBrush shadow = new(Color.FromArgb(90, 0, 0, 40)))
+        using (SolidBrush shadow = new(Color.FromArgb(100, 0, 0, 25)))
         {
-            g.FillEllipse(shadow, bounds.X + 1.2f, bounds.Y + 1.5f, bounds.Width, bounds.Height);
+            g.FillEllipse(shadow, bounds.X + 1.2f, bounds.Y + 1.6f, bounds.Width, bounds.Height);
         }
 
-        // Glossy aqua sphere gradient matching ScanTailor's aqua-sphere.svg
         using (GraphicsPath path = new())
         {
             path.AddEllipse(bounds);
             using PathGradientBrush pgb = new(path)
             {
                 CenterPoint = new PointF(center.X - r * 0.28f, center.Y - r * 0.28f),
-                CenterColor = Color.FromArgb(255, 175, 245, 255),
-                SurroundColors = new[] { Color.FromArgb(255, 0, 95, 215) }
+                CenterColor = Color.FromArgb(255, 195, 248, 255),
+                SurroundColors = new[] { Color.FromArgb(255, 10, 115, 240) }
             };
             g.FillEllipse(pgb, bounds);
         }
 
-        // Specular highlight
-        using (SolidBrush highlight = new(Color.FromArgb(190, 255, 255, 255)))
+        using (SolidBrush highlight = new(Color.FromArgb(200, 255, 255, 255)))
         {
             g.FillEllipse(highlight, center.X - r * 0.52f, center.Y - r * 0.58f, r * 0.65f, r * 0.45f);
         }
 
-        using (Pen rim = new(Color.FromArgb(230, 0, 45, 135), 1.1f))
+        using (Pen rim = new(Color.FromArgb(230, 255, 255, 255), 1.1f))
         {
             g.DrawEllipse(rim, bounds);
         }
     }
 
     /// <summary>
-    /// Exact reproduction of ScanTailor Advanced's output::DewarpingView::onPaint:
-    /// - Translucent white left/right margin masks: rgba(255, 255, 255, 150)
-    /// - 30x30 blue 3D-projected cylindrical mesh grid (numVertGridLines = 30, numHorGridLines = 30)
-    /// - Interactive Top &amp; Bottom XSpline red control points + cyan hover new-point indicator
+    /// Exact reproduction of ScanTailor Advanced's output::DewarpingView::onPaint.
     /// </summary>
     private void DrawScanTailorDewarpOverlay(Graphics g)
     {
@@ -759,15 +1497,13 @@ public sealed class ScanTailorCanvasControl : Control
 
         g.SmoothingMode = SmoothingMode.AntiAlias;
 
-        // 1. Translucent white shading outside left and right vertical boundaries
         DrawTranslucentSideMargins(g, model);
 
-        // 2. 30 x 30 blue cylindrical surface grid
         const int numVertGridLines = 30;
         const int numHorGridLines = 30;
         bool validModel = model.IsValid();
 
-        using Pen gridPen = new(Color.FromArgb(225, 0, 50, 235), 1.25f);
+        using Pen gridPen = new(Color.FromArgb(225, 10, 120, 255), 1.25f);
 
         if (validModel)
         {
@@ -814,7 +1550,7 @@ public sealed class ScanTailorCanvasControl : Control
 
         if (!validModel)
         {
-            using Pen warnPen = new(Color.FromArgb(220, 220, 40, 40), 1.6f);
+            using Pen warnPen = new(Color.FromArgb(230, 255, 69, 58), 1.8f);
             PointF[] topPts = ToScreenArray(model.TopCurve.Polyline);
             PointF[] botPts = ToScreenArray(model.BottomCurve.Polyline);
             if (topPts.Length >= 2 && botPts.Length >= 2)
@@ -826,8 +1562,7 @@ public sealed class ScanTailorCanvasControl : Control
             }
         }
 
-        // Bold top & bottom spline highlight so directrices stand out clearly
-        using (Pen directrixPen = new(Color.FromArgb(255, 0, 25, 190), 2.0f))
+        using (Pen directrixPen = new(Color.FromArgb(255, 0, 85, 235), 2.1f))
         {
             PointF[] topPts = ToScreenArray(model.TopCurve.Polyline);
             PointF[] botPts = ToScreenArray(model.BottomCurve.Polyline);
@@ -835,7 +1570,6 @@ public sealed class ScanTailorCanvasControl : Control
             if (botPts.Length >= 2) g.DrawLines(directrixPen, botPts);
         }
 
-        // 3. Draw XSpline red control points & cyan hover point
         PaintXSplineHandles(g, _topSpline, curveIdx: 0);
         PaintXSplineHandles(g, _bottomSpline, curveIdx: 1);
     }
@@ -854,7 +1588,6 @@ public sealed class ScanTailorCanvasControl : Control
 
         using SolidBrush maskBrush = new(Color.FromArgb(145, 255, 255, 255));
 
-        // Left margin quad clipped to page left side
         Line2d leftLine = new(topLeft, botLeft);
         if (leftLine.TryIntersect(new Line2d(imgTL, imgTR), out Vec2d lTopHit, out _) &&
             leftLine.TryIntersect(new Line2d(imgBL, imgBR), out Vec2d lBotHit, out _))
@@ -871,7 +1604,6 @@ public sealed class ScanTailorCanvasControl : Control
             g.FillPolygon(maskBrush, leftPoly);
         }
 
-        // Right margin quad clipped to page right side
         Line2d rightLine = new(topRight, botRight);
         if (rightLine.TryIntersect(new Line2d(imgTL, imgTR), out Vec2d rTopHit, out _) &&
             rightLine.TryIntersect(new Line2d(imgBL, imgBR), out Vec2d rBotHit, out _))
@@ -902,28 +1634,27 @@ public sealed class ScanTailorCanvasControl : Control
             float r = isHovered ? 6.5f : (isEndpoint ? 5.5f : 4.8f);
             RectangleF rect = new(pt.X - r, pt.Y - r, r * 2f, r * 2f);
 
-            using (SolidBrush halo = new(Color.FromArgb(230, 255, 255, 255)))
+            using (SolidBrush halo = new(Color.FromArgb(235, 255, 255, 255)))
             {
                 g.FillEllipse(halo, rect.X - 1.5f, rect.Y - 1.5f, rect.Width + 3f, rect.Height + 3f);
             }
 
-            using (SolidBrush fill = new(isHovered ? Color.FromArgb(255, 255, 60, 0) : Color.Red))
+            using (SolidBrush fill = new(isHovered ? Color.FromArgb(255, 255, 105, 55) : Color.FromArgb(255, 255, 59, 48)))
             {
                 g.FillEllipse(fill, rect);
             }
 
-            using (Pen border = new(Color.FromArgb(220, 110, 0, 0), 1.2f))
+            using (Pen border = new(Color.FromArgb(220, 120, 10, 10), 1.2f))
             {
                 g.DrawEllipse(border, rect);
             }
         }
 
-        // Cyan hover point when cursor is close to the curve (DewarpingView.cpp line 261: 0x00ffff)
         if (_hasCurveAddPreview && _addPreviewCurveIdx == curveIdx && _dragKind == DragKind.None)
         {
             float r = 5.0f;
             RectangleF rect = new(_addPreviewScreenPt.X - r, _addPreviewScreenPt.Y - r, r * 2f, r * 2f);
-            using SolidBrush cyanBrush = new(Color.FromArgb(255, 0, 255, 255));
+            using SolidBrush cyanBrush = new(Color.FromArgb(255, 90, 245, 255));
             using Pen darkRim = new(Color.FromArgb(220, 0, 90, 120), 1.3f);
             g.FillEllipse(cyanBrush, rect);
             g.DrawEllipse(darkRim, rect);
@@ -936,7 +1667,7 @@ public sealed class ScanTailorCanvasControl : Control
         float h = ClientSize.Height;
         PointF center = GetImageRotationOrigin();
         g.SmoothingMode = SmoothingMode.None;
-        using Pen subtlePen = new(Color.FromArgb(45, 0, 110, 220), 1f);
+        using Pen subtlePen = new(Color.FromArgb(45, 10, 132, 255), 1f);
         for (float y = center.Y; y > 0; y -= _gridCellSize)
         {
             g.DrawLine(subtlePen, 0, y, w, y);
@@ -959,7 +1690,6 @@ public sealed class ScanTailorCanvasControl : Control
             System.Math.Max(10f, ClientSize.Width - 2f * margin),
             System.Math.Max(10f, ClientSize.Height - 2f * margin));
 
-        // Scale (1.0, m_maxRotationSin) into reduced keeping aspect ratio (exact port of ImageView::getRotationArcSquare)
         float scale = System.Math.Min(reduced.Width / 1.0f, reduced.Height / (float)MaxRotationSin);
         float side = scale;
         PointF c = new(reduced.Left + reduced.Width * 0.5f, reduced.Top + reduced.Height * 0.5f);
@@ -1027,12 +1757,6 @@ public sealed class ScanTailorCanvasControl : Control
         }
     }
 
-    /// <summary>
-    /// Exact port of ScanTailor Advanced's InteractiveXSpline::controlPointMoveRequest:
-    /// - Interior points move freely
-    /// - Endpoints rotate and scale the entire spline relative to the opposite endpoint,
-    ///   OR translate along Y / X axis when holding Ctrl / Shift!
-    /// </summary>
     private void HandleSplineControlPointMove(int curveIdx, int pointIdx, Point screenPos, Keys modifiers)
     {
         XSpline spline = curveIdx == 0 ? _topSpline : _bottomSpline;
@@ -1064,7 +1788,6 @@ public sealed class ScanTailorCanvasControl : Control
             {
                 if (!modified)
                 {
-                    // Similarity transform (rotation + uniform scale) mapping 'from' -> 'to' around 'origin'
                     double denom = from.SquaredNorm;
                     double cosS = (from.X * to.X + from.Y * to.Y) / denom;
                     double sinS = (from.X * to.Y - from.Y * to.X) / denom;
@@ -1080,7 +1803,6 @@ public sealed class ScanTailorCanvasControl : Control
                 }
                 else
                 {
-                    // Ctrl = vertical shift only; Shift = horizontal shift only
                     Vec2d shiftVec = storagePt - oldPos;
                     for (int i = 0; i < n; i++)
                     {
@@ -1112,7 +1834,7 @@ public sealed class ScanTailorCanvasControl : Control
         XSpline spline = curveIdx == 0 ? _topSpline : _bottomSpline;
         if (pointIdx <= 0 || pointIdx >= spline.NumControlPoints - 1)
         {
-            return false; // Endpoints cannot be deleted
+            return false;
         }
 
         spline.EraseControlPoint(pointIdx);
@@ -1134,33 +1856,65 @@ public sealed class ScanTailorCanvasControl : Control
         if (_showFinalPreview)
         {
             Cursor = Cursors.Default;
-            StatusTipChanged?.Invoke(this, "結果預覽模式：滾輪縮放、拖曳平移，確認文字行已完全水平後點擊「確定套用」");
+            StatusTipChanged?.Invoke(this, "預覽模式：滾輪縮放 · 拖曳平移 · 確認無誤後點擊右下角「套用校正」");
             return;
         }
 
-        if (_activeTab == ActiveFilterTab.Deskew)
+        switch (_activeTab)
         {
-            int hit = HitTestDeskewHandles(mousePos);
-            if (hit != _hoveredDeskewHandle)
+            case ActiveFilterTab.Deskew:
             {
-                _hoveredDeskewHandle = hit;
-                Invalidate();
+                int hit = HitTestDeskewHandles(mousePos);
+                if (hit != _hoveredDeskewHandle)
+                {
+                    _hoveredDeskewHandle = hit;
+                    Invalidate();
+                }
+
+                if (hit >= 0)
+                {
+                    Cursor = Cursors.Hand;
+                    StatusTipChanged?.Invoke(this, "拖曳藍色圓弧控制球以旋轉校正圖片");
+                }
+                else
+                {
+                    Cursor = Cursors.Default;
+                    UpdateDefaultStatusTip();
+                }
+                break;
             }
 
-            if (hit >= 0)
+            case ActiveFilterTab.SelectContent:
             {
-                Cursor = Cursors.Hand;
-                StatusTipChanged?.Invoke(this, "拖曳此藍色球形控制點以旋轉校正圖片");
+                HitTestSelectContentBoxes(mousePos, ModifierKeys, out BoxTarget target, out BoxEdgeMask edges);
+                if (target != _hoveredBoxTarget || edges != _hoveredBoxEdges)
+                {
+                    _hoveredBoxTarget = target;
+                    _hoveredBoxEdges = edges;
+                    Invalidate();
+                }
+
+                if (target != BoxTarget.None && edges != BoxEdgeMask.None)
+                {
+                    Cursor = GetCursorForBoxEdges(edges);
+                    string boxName = target == BoxTarget.Page ? "橘色 Page Box (頁面框)" : "藍色 Content Box (內容框)";
+                    StatusTipChanged?.Invoke(
+                        this,
+                        edges == BoxEdgeMask.MoveAll
+                            ? $"拖曳以整體平移 {boxName}"
+                            : $"拖曳邊緣或四角以調整 {boxName} 範圍");
+                }
+                else
+                {
+                    Cursor = Cursors.Default;
+                    UpdateDefaultStatusTip();
+                }
+                break;
             }
-            else
-            {
-                Cursor = Cursors.Default;
-                UpdateDefaultStatusTip();
-            }
-        }
-        else
-        {
-            UpdateDewarpHover(mousePos);
+
+            case ActiveFilterTab.Dewarping:
+                UpdateDewarpHover(mousePos);
+                break;
         }
     }
 
@@ -1170,7 +1924,7 @@ public sealed class ScanTailorCanvasControl : Control
         {
             ClearHoverState();
             Cursor = Cursors.Default;
-            StatusTipChanged?.Invoke(this, "曲面展平目前已關閉（請在右側面板選擇 Auto / Manual / Marginal 啟用 30×30 曲面網格）");
+            StatusTipChanged?.Invoke(this, "曲面展平目前已關閉（請在右側選擇 Auto / Manual / Marginal 啟用 30×30 曲面網格）");
             return;
         }
 
@@ -1218,7 +1972,6 @@ public sealed class ScanTailorCanvasControl : Control
         }
         else
         {
-            // Check curve proximity for adding a new cyan control point
             Vec2d mouseImg = ScreenToImage(mousePos);
             float bestCurveSq = SplineCurveProximityPx * SplineCurveProximityPx;
 
@@ -1266,6 +2019,8 @@ public sealed class ScanTailorCanvasControl : Control
     private void ClearHoverState()
     {
         _hoveredDeskewHandle = -1;
+        _hoveredBoxTarget = BoxTarget.None;
+        _hoveredBoxEdges = BoxEdgeMask.None;
         _hoveredCurveIdx = -1;
         _hoveredPointIdx = -1;
         _hasCurveAddPreview = false;
@@ -1276,16 +2031,35 @@ public sealed class ScanTailorCanvasControl : Control
     {
         if (_showFinalPreview)
         {
-            StatusTipChanged?.Invoke(this, "結果預覽模式：滾輪縮放、拖曳平移");
+            StatusTipChanged?.Invoke(this, "預覽模式：滾輪縮放 · 拖曳平移");
+            return;
         }
-        else if (_activeTab == ActiveFilterTab.Deskew)
+
+        switch (_activeTab)
         {
-            StatusTipChanged?.Invoke(this, "拖曳左右藍色圓弧球點旋轉 | Ctrl+滾輪 旋轉 0.10° | Ctrl+Shift+滾輪 細微旋轉 0.05° | , / . 鍵微調");
+            case ActiveFilterTab.Deskew:
+                StatusTipChanged?.Invoke(this, "拖曳左右圓弧球點旋轉 | Ctrl+滾輪 0.10° | Ctrl+Shift+滾輪 0.05° | , / . 鍵微調");
+                break;
+
+            case ActiveFilterTab.SelectContent:
+                StatusTipChanged?.Invoke(this, "拖曳橘框(Page)或藍框(Content)邊角調整範圍 | 按住 Shift+拖曳 整體平移框 | 雙擊吸附文字邊緣 | 右鍵建立/移除內容框");
+                break;
+
+            case ActiveFilterTab.Dewarping:
+                StatusTipChanged?.Invoke(this, "拖曳紅點貼合彎曲文字行 | 點擊曲線新增控制點 | 游標移至紅點按 D 或右鍵刪除");
+                break;
         }
-        else
-        {
-            StatusTipChanged?.Invoke(this, "拖曳紅點貼合彎曲文字行 | 點擊曲線新增控制點 | 游標移至紅點按 D 或右鍵刪除 | 滾輪縮放 · 拖曳平移");
-        }
+    }
+
+    public RectangleF RectImageToScreen(Rect2d r)
+    {
+        PointF tl = ImageToScreen(new Vec2d(r.Left, r.Top));
+        PointF br = ImageToScreen(new Vec2d(r.Right, r.Bottom));
+        return new RectangleF(
+            System.Math.Min(tl.X, br.X),
+            System.Math.Min(tl.Y, br.Y),
+            System.Math.Abs(br.X - tl.X),
+            System.Math.Abs(br.Y - tl.Y));
     }
 
     public PointF ImageToScreen(Vec2d imgPt)

@@ -5,6 +5,7 @@ using ScanTailor.Core.Deskew;
 using ScanTailor.Core.Dewarping;
 using ScanTailor.Core.ImageProc;
 using ScanTailor.Core.Math;
+using ScanTailor.Core.SelectContent;
 
 namespace ScanTailor.Core.Tests;
 
@@ -22,6 +23,8 @@ internal static class Program
         RunTest("3. Deskew SkewFinder (+6.80° tilt + RasterDeskewer residual < 0.08°)", () => TestDeskew(+6.80, withHorizontalShadow: false));
         RunTest("4. CylindricalSurfaceDewarper 30x30 3D projective roundtrip", TestCylindricalDewarperRoundtrip);
         RunTest("5. AutoDewarpTracer + RasterDewarper end-to-end curved book page flattening", TestAutoDewarpCurvedBookPage);
+        RunTest("6. PhysSizeCalc A4 (210 × 297 mm) physical conversion & PageRect creation", TestA4PhysicalPageBox);
+        RunTest("7. SelectContentFinder PageBox + ContentBox (trims black borders, spine shadow & margin specks)", TestSelectContentPageAndContentBoxes);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -269,6 +272,96 @@ internal static class Program
         }
 
         return maxY - minY;
+    }
+
+    private static void TestA4PhysicalPageBox()
+    {
+        var (wPx, hPx) = PhysSizeCalc.MmToPixels(PhysSizeCalc.A4WidthMm, PhysSizeCalc.A4HeightMm, 300.0, 300.0);
+        // 210 / 25.4 * 300 = 2480.31496, 297 / 25.4 * 300 = 3507.8740
+        AssertTrue(System.Math.Abs(wPx - 2480.315) < 0.05, $"Expected A4 width ~2480.31 px @ 300 DPI, got {wPx:F2}");
+        AssertTrue(System.Math.Abs(hPx - 3507.874) < 0.05, $"Expected A4 height ~3507.87 px @ 300 DPI, got {hPx:F2}");
+
+        Rect2d a4Rect = PhysSizeCalc.CreatePageRectFromMm(
+            PhysSizeCalc.A4WidthMm,
+            PhysSizeCalc.A4HeightMm,
+            300.0,
+            300.0,
+            new Vec2d(1300.0, 1800.0),
+            imageWidth: 2600,
+            imageHeight: 3600);
+
+        var (roundW, roundH) = PhysSizeCalc.PixelsToMm(a4Rect.Width, a4Rect.Height, 300.0, 300.0);
+        Console.WriteLine($"         A4 @ 300 DPI => {a4Rect.Width:F1} × {a4Rect.Height:F1} px ({roundW:F2} × {roundH:F2} mm)");
+        AssertTrue(System.Math.Abs(roundW - 210.0) < 1e-4 && System.Math.Abs(roundH - 297.0) < 1e-4, "A4 mm roundtrip mismatch.");
+    }
+
+    private static void TestSelectContentPageAndContentBoxes()
+    {
+        // Synthetic 1200 x 1600 scan @ 150 DPI:
+        // - Dark scanner outer border: Left 0..70, Top 0..60, Right 1135..1200, Bottom 1540..1600
+        // - White paper sheet: (70, 60) -> (1135, 1540)
+        // - Thick vertical book-spine dark shadow strip inside left edge of paper: x = 70..108, full height!
+        // - Random small 2x2 dust specks in paper margins (e.g. at (150, 110) and (1060, 1460))
+        // - True printed text block: x = [210 .. 980], y = [200 .. 1380]
+        int w = 1200, h = 1600;
+        BgraImage scan = new(w, h);
+        Bgra32 darkLid = new(18, 18, 20, 255);
+        Bgra32 paper = new(246, 247, 244, 255);
+        Bgra32 ink = new(25, 25, 28, 255);
+
+        scan.Fill(darkLid);
+        FillRect(scan, 70, 60, 1065, 1480, paper);
+
+        // Thick vertical spine shadow on left edge of paper (width 32px, full height 1480px)
+        FillRect(scan, 70, 60, 32, 1480, new Bgra32(30, 30, 34, 255));
+
+        // Margin dust specks (2x2 px)
+        FillRect(scan, 145, 110, 2, 2, ink);
+        FillRect(scan, 1070, 1470, 2, 2, ink);
+
+        // Printed text lines inside [210..980, 200..1380]
+        Random rng = new(99);
+        for (int y = 200; y <= 1364; y += 36)
+        {
+            int x = 210;
+            while (x < 960)
+            {
+                int wordW = System.Math.Min(rng.Next(28, 72), 980 - x);
+                for (int cx = x; cx < x + wordW - 6; cx += 9)
+                {
+                    FillRect(scan, cx, y, 6, 14, ink);
+                }
+                x += wordW + rng.Next(12, 22);
+            }
+        }
+
+        Rect2d pageBox = SelectContentFinder.FindPageBox(scan, 150.0, 150.0, fineTuneCorners: true);
+        Console.WriteLine($"         PageBox: Left={pageBox.Left:F1}, Top={pageBox.Top:F1}, Right={pageBox.Right:F1}, Bottom={pageBox.Bottom:F1}");
+        AssertTrue(pageBox.Left >= 55 && pageBox.Left <= 125, $"Expected PageBox.Left to trim dark border (~70..102), got {pageBox.Left:F1}");
+        AssertTrue(pageBox.Top >= 45 && pageBox.Top <= 80, $"Expected PageBox.Top ~60, got {pageBox.Top:F1}");
+        AssertTrue(pageBox.Right >= 1115 && pageBox.Right <= 1150, $"Expected PageBox.Right ~1135, got {pageBox.Right:F1}");
+        AssertTrue(pageBox.Bottom >= 1520 && pageBox.Bottom <= 1555, $"Expected PageBox.Bottom ~1540, got {pageBox.Bottom:F1}");
+
+        Rect2d contentBox = SelectContentFinder.FindContentBox(scan, 150.0, 150.0, pageBox);
+        Console.WriteLine($"         ContentBox: Left={contentBox.Left:F1}, Top={contentBox.Top:F1}, Right={contentBox.Right:F1}, Bottom={contentBox.Bottom:F1}");
+        AssertTrue(contentBox.Left >= 195 && contentBox.Left <= 225, $"ContentBox.Left should reject spine shadow & speck (~210), got {contentBox.Left:F1}");
+        AssertTrue(contentBox.Top >= 185 && contentBox.Top <= 215, $"ContentBox.Top should be ~200, got {contentBox.Top:F1}");
+        AssertTrue(contentBox.Right >= 945 && contentBox.Right <= 995, $"ContentBox.Right should be ~980, got {contentBox.Right:F1}");
+        AssertTrue(contentBox.Bottom >= 1360 && contentBox.Bottom <= 1395, $"ContentBox.Bottom should be ~1378, got {contentBox.Bottom:F1}");
+
+        // Verify pipeline cleans outer scanner lid & spine shadow to clean paper color
+        BgraImage cleaned = ScanTailorPipeline.Process(
+            scan,
+            deskewAngleDeg: 0.0,
+            DewarpingMode.Off,
+            distortionModel: null,
+            depthPerception: 2.0,
+            bgColor: paper,
+            selectContent: new SelectContentOptions(BoxDetectMode.Auto, pageBox, BoxDetectMode.Auto, contentBox));
+
+        AssertTrue(cleaned[10, 10].R == paper.R, "Outer dark lid pixel should be cleaned to paper color.");
+        AssertTrue(cleaned[85, 500].R == paper.R, "Spine shadow pixel outside ContentBox should be cleaned to paper color.");
+        AssertTrue(cleaned[212, 204].R == ink.R, "Text pixel inside ContentBox must remain intact.");
     }
 
     private static void FillRect(BgraImage img, int x0, int y0, int rw, int rh, Bgra32 color)
