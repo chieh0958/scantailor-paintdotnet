@@ -4,6 +4,7 @@ using ScanTailor.Core;
 using ScanTailor.Core.Deskew;
 using ScanTailor.Core.Dewarping;
 using ScanTailor.Core.ImageProc;
+using ScanTailor.Core.Levels;
 using ScanTailor.Core.Math;
 using ScanTailor.Core.SelectContent;
 
@@ -25,6 +26,8 @@ internal static class Program
         RunTest("5. AutoDewarpTracer + RasterDewarper end-to-end curved book page flattening", TestAutoDewarpCurvedBookPage);
         RunTest("6. PhysSizeCalc A4 (210 × 297 mm) physical conversion & PageRect creation", TestA4PhysicalPageBox);
         RunTest("7. SelectContentFinder PageBox + ContentBox (trims black borders, spine shadow & margin specks)", TestSelectContentPageAndContentBoxes);
+        RunTest("8. LevelsAdjust LUT, Paint.NET Gamma convention, Histogram projection & Auto-Levels", TestLevelsLutAndHistogram);
+        RunTest("9. LevelsPresetStore JSON persistence, per-category factory restore & Quick Deskew+Levels", TestLevelsPresetsAndQuickPipeline);
 
         Console.WriteLine($"=== Summary: {_passed} passed, {_failed} failed ===");
         return _failed == 0 ? 0 : 1;
@@ -362,6 +365,125 @@ internal static class Program
         AssertTrue(cleaned[10, 10].R == paper.R, "Outer dark lid pixel should be cleaned to paper color.");
         AssertTrue(cleaned[85, 500].R == paper.R, "Spine shadow pixel outside ContentBox should be cleaned to paper color.");
         AssertTrue(cleaned[212, 204].R == ink.R, "Text pixel inside ContentBox must remain intact.");
+    }
+
+    private static void TestLevelsLutAndHistogram()
+    {
+        // 1. Identity check
+        byte[] idLut = ChannelLevels.Identity.BuildLut();
+        for (int i = 0; i < 256; i++)
+        {
+            AssertTrue(idLut[i] == i, $"Identity LUT mismatch at {i}: got {idLut[i]}");
+        }
+
+        // 2. Paint.NET Gamma convention check: Gamma = 0.78 brightens mid-gray 128 -> ~148 (pow(0.5, 0.78) * 255 = 148.5)
+        ChannelLevels brighten = new(0, 255, 0.78, 0, 255);
+        byte midBright = brighten.MapByte(128);
+        AssertTrue(midBright >= 147 && midBright <= 151, $"Expected Paint.NET gamma 0.78 to brighten 128 to ~149, got {midBright}");
+
+        // GammaFromMidtoneFraction roundtrip
+        double pos = brighten.GetOutputMidtoneNormalizedPosition();
+        double gammaBack = ChannelLevels.GammaFromMidtoneFraction(pos);
+        AssertTrue(System.Math.Abs(gammaBack - 0.78) <= 0.01, $"Gamma roundtrip mismatch: expected 0.78, got {gammaBack:F2}");
+
+        // 3. Per-channel independent R/G/B mapping + alpha preservation
+        BgraImage img = new(4, 4);
+        img.Fill(new Bgra32(120, 180, 60, 200));
+        LevelsSettings perCh = new(
+            Red: new ChannelLevels(50, 200, 1.0, 0, 255),   // 60 -> (10/150)*255 = 17
+            Green: new ChannelLevels(0, 180, 1.0, 0, 255),  // 180 -> 255
+            Blue: ChannelLevels.Identity);                  // 120 -> 120
+
+        BgraImage mapped = LevelsAdjust.Apply(img, perCh);
+        Bgra32 px = mapped[1, 1];
+        AssertTrue(px.R == 17 && px.G == 255 && px.B == 120 && px.A == 200,
+            $"Per-channel levels mismatch: R={px.R}, G={px.G}, B={px.B}, A={px.A}");
+
+        // 4. Histogram projection & document-aware Auto-Levels
+        BgraImage doc = new(100, 100);
+        doc.Fill(new Bgra32(226, 228, 230, 255)); // Off-white scan paper
+        FillRect(doc, 20, 20, 30, 30, new Bgra32(42, 42, 44, 255)); // Dark gray toner
+
+        HistogramRgb inHist = HistogramRgb.FromImage(doc);
+        LevelsSettings autoSet = LevelsAdjust.ComputeAutoLevels(inHist, LevelsSettings.Identity);
+        AssertTrue(autoSet.Green.InLow >= 38 && autoSet.Green.InLow <= 46, $"Auto InLow expected ~42, got {autoSet.Green.InLow}");
+        AssertTrue(autoSet.Green.InHigh >= 224 && autoSet.Green.InHigh <= 232, $"Auto InHigh expected ~228, got {autoSet.Green.InHigh}");
+        AssertTrue(System.Math.Abs(autoSet.Green.Gamma - 1.00) < 1e-3, $"Document Auto-Levels should keep Gamma=1.00, got {autoSet.Green.Gamma}");
+
+        HistogramRgb outHist = inHist.ProjectOutput(autoSet);
+        AssertTrue(outHist.Green[0] == 900 && outHist.Green[255] == 9100,
+            $"Projected output histogram mismatch: bin0={outHist.Green[0]}, bin255={outHist.Green[255]}");
+    }
+
+    private static void TestLevelsPresetsAndQuickPipeline()
+    {
+        // 1. Verify factory defaults & single-category restore isolation
+        LevelsPresetCollection store = LevelsPresetCollection.CreateFactoryDefaults();
+        AssertTrue(store.ActiveCategory == LevelsPresetCategory.Text, "Default active category should be Text.");
+        AssertTrue(!store.Text.IsIdentity && !store.Mixed.IsIdentity && !store.Photo.IsIdentity && store.Manual.IsIdentity,
+            "Factory presets should provide tailored values for Text/Mixed/Photo and identity for Manual.");
+
+        // Customize both Text and Mixed
+        LevelsSettings customText = LevelsSettings.Uniform(70, 195, 1.25);
+        LevelsSettings customMixed = LevelsSettings.Uniform(35, 220, 1.05);
+        store.SetPreset(LevelsPresetCategory.Text, customText);
+        store.SetPreset(LevelsPresetCategory.Mixed, customMixed);
+        store.ActiveCategory = LevelsPresetCategory.Mixed;
+
+        string tmpJson = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"scantailor_levels_test_{Guid.NewGuid():N}.json");
+        try
+        {
+            LevelsPresetStore.SaveToFile(tmpJson, store);
+            LevelsPresetCollection reloaded = LevelsPresetStore.LoadFromFile(tmpJson);
+
+            AssertTrue(reloaded.ActiveCategory == LevelsPresetCategory.Mixed, "Reloaded ActiveCategory mismatch.");
+            AssertTrue(reloaded.Text.ValueEquals(customText), "Reloaded custom Text preset mismatch.");
+            AssertTrue(reloaded.Mixed.ValueEquals(customMixed), "Reloaded custom Mixed preset mismatch.");
+
+            // Restore ONLY Text to factory defaults; Mixed must remain customMixed!
+            reloaded.RestoreCategoryToFactoryDefault(LevelsPresetCategory.Text);
+            AssertTrue(reloaded.Text.ValueEquals(LevelsPresets.GetFactoryDefault(LevelsPresetCategory.Text)),
+                "Text preset did not restore to factory default.");
+            AssertTrue(reloaded.Mixed.ValueEquals(customMixed),
+                "Restoring Text must NOT alter customized Mixed preset!");
+        }
+        finally
+        {
+            if (System.IO.File.Exists(tmpJson))
+            {
+                System.IO.File.Delete(tmpJson);
+            }
+        }
+
+        // 2. End-to-end Quick Action simulation: skewed gray-paper text document -> Auto Deskew + Text Levels preset
+        int w = 800, h = 1000;
+        BgraImage page = new(w, h);
+        page.Fill(new Bgra32(222, 224, 225, 255)); // Dingy gray scan paper (>= 205 -> should become pure 255 white!)
+        Bgra32 fadedInk = new(48, 48, 50, 255);     // Faded dark gray toner (<= 55 -> should become pure 0 black!)
+        for (int line = 0; line < 14; line++)
+        {
+            int y = 160 + line * 48;
+            for (int x = 140; x < 650; x += 12)
+            {
+                if ((x / 60) % 4 == 3) continue;
+                FillRect(page, x, y, 8, 13, fadedInk);
+            }
+        }
+
+        BgraImage skewed = RasterDeskewer.Rotate(page, -3.40, page.EstimateBackgroundColor());
+
+        SkewFinder finder = new();
+        SkewResult skew = finder.EstimateDeskewAngle(skewed, 300.0, 300.0);
+        AssertTrue(skew.IsConfident && System.Math.Abs(skew.DeskewAngleDeg - 3.40) < 0.15,
+            $"Quick pipeline SkewFinder expected ~+3.40°, got {skew.DeskewAngleDeg:F2}°");
+
+        BgraImage quickOut = RasterDeskewer.Rotate(skewed, skew.DeskewAngleDeg, skewed.EstimateBackgroundColor());
+        LevelsAdjust.ApplyInPlace(quickOut, LevelsPresets.GetFactoryDefault(LevelsPresetCategory.Text));
+
+        // Paper background (including rotated corners!) must now be pure 255 white
+        AssertTrue(quickOut[10, 10].R == 255 && quickOut[10, 10].G == 255 && quickOut[10, 10].B == 255,
+            $"Rotated corner paper should whiten to 255, got ({quickOut[10, 10].R},{quickOut[10, 10].G},{quickOut[10, 10].B})");
+        AssertTrue(quickOut[400, 100].G == 255, "Interior paper background should whiten to 255.");
     }
 
     private static void FillRect(BgraImage img, int x0, int y0, int rw, int rh, Bgra32 color)
